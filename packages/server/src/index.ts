@@ -30,7 +30,7 @@ async function main() {
   console.log(`SNIPER-BENCH Server läuft auf http://${host}:${port}`);
   console.log(`OpenAPI: http://${host}:${port}/v1/openapi.json`);
   console.log(`Spectate-Token: ${runManager.spectateToken}`);
-  console.log(`Viewer-URL: http://127.0.0.1:5173/?token=${runManager.spectateToken}`);
+  console.log(`Viewer-URL: http://localhost:${process.env.VIEWER_PORT ?? 5173}/?token=${runManager.spectateToken}`);
 
   const shutdown = async () => {
     await app.close();
