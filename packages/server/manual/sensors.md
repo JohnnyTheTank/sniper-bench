@@ -1,11 +1,7 @@
 # Sensoren & Aufklärung
 
-- `POST /sensors/spotting-scope/scan` → gibt `202 Accepted` mit `jobId` zurück.
-  - Ergebnis abrufen über `GET /jobs/{jobId}`.
-  - Liefert für Stage 3 Kontakte (`contactId`, `azimuthDeg`, `apparentHeightMil`, `standardHeightM`, `hatColor`, `heldItem`, `signText`), aber **keine Entfernung**!
-  - Achtung: Ein Scan kann durch Nebel fehlschlagen (`status: "failed"`). In diesem Fall einfach einen neuen Scan starten!
-- `POST /sensors/rangefinder` (`{"targetId": "..."}`) → misst Schrägentfernung (`slantRangeM`), Horizontalentfernung (`horizontalRangeM`), Steigungswinkel (`inclineDeg`) und Peilung.
-  - **Batterie:** Nur **3 Messungen** für Stages 0–5 (plus **1 Notzelle** zu Beginn von Stage 7). Danach `409 BATTERY_DEPLETED`!
-- `GET /sensors/wind` → liefert Temperatur, Luftdruck, leicht verrauschten lokalen Wind sowie beobachtete Windflaggen (`windFlags`) entlang der Bahn.
-- `GET /sensors/target-cam/{targetId}` → liefert Trefferkoordinaten `(dxCm, dyCm)` auf der Anschussscheibe (Stage 1) bzw. Trefferstatus.
-- `GET /ballistics/table?ammo=...&page=1` → paginierte Ballistik-Tabelle unter Normbedingungen (`pageSize = 8`, Seiten 1–3).
+- `POST /sensors/spotting-scope/scan` → `202` mit `jobId`; Ergebnis über `GET /jobs/{jobId}`. Liefert Kontakte mit Peilung, scheinbarer Höhe in mil (Strichplatten-Ablesung) und sichtbaren Merkmalen. Keine Entfernungen. Jobs können fehlschlagen.
+- `POST /sensors/rangefinder` (`{"targetId"}`) → Schrägentfernung, Horizontalentfernung, Neigung und Peilung zur aktuellen Zielposition. Batterie: **3 Messungen** insgesamt, zu Beginn von Stage 7 eine zusätzliche Notzelle.
+- `GET /sensors/wind` → Temperatur, Luftdruck, Wind am Schützenstand (Windmesser, verrauscht) und Schätzungen der Windflaggen je Bahnsegment (grob).
+- `GET /sensors/target-cam/{targetId}` → Einschläge auf der Anschussscheibe (`dxCm`, `dyCm` relativ zur Scheibenmitte).
+- `GET /ballistics/table?ammo=...&page=...` → gemessene Ballistik-Tabelle (siehe Kapitel Ballistik).

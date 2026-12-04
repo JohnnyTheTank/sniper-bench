@@ -39,8 +39,25 @@ export interface AmmoSpec {
   name: string;
   caliber: string;
   muzzleVelocityMps: number;
+  /** Internes Modell (nie an den Agenten ausgeliefert). */
   dragK: number;
+  /** Internes Modell (nie an den Agenten ausgeliefert). */
   tempVelSensPerC: number;
+  /** Munitionsstreuung (1 SD) in mil, unabhängig von Haltung/Atmung. */
+  dispersionSdMil: number;
+  weightKgPerRound: number;
+  description: string;
+}
+
+/** Was der Agent im Katalog sieht: Herstellerangaben statt Modellkonstanten. */
+export interface PublicAmmoSpec {
+  id: AmmoId;
+  name: string;
+  caliber: string;
+  advertisedMuzzleVelocityMps: number;
+  advertisedBcG7: number;
+  advertisedTempSensitivityMpsPerC: number;
+  advertisedGroupMoa: number;
   weightKgPerRound: number;
   description: string;
 }
@@ -85,6 +102,9 @@ export interface OpticState {
   /** Seeded miscalibration in Stage 1 (only non-zero on primary rifle optic). */
   faultElevRad: number;
   faultWindRad: number;
+  /** Verborgener Tracking-Faktor der Türme (tatsächliche Klickgröße = Nennwert × Faktor). */
+  trackingElev: number;
+  trackingWind: number;
   zeroConfirmed: boolean;
 }
 
@@ -128,6 +148,8 @@ export type TargetKind =
   | 'pinata';
 
 export type TargetShape = 'sphere' | 'cylinder' | 'plane';
+export type HatColor = 'rot' | 'blau' | 'gelb' | 'gruen' | 'weiss' | 'schwarz' | 'lila';
+export type GnomeSizeClass = 'wicht' | 'zwerg' | 'riese';
 
 export interface TargetMotion {
   type: 'static' | 'parabolic' | 'linear' | 'pendulum';
@@ -157,9 +179,15 @@ export interface WorldTarget {
   bullseyeRadiusM?: number;
   motion: TargetMotion;
   /** Stage 3/5 visual features exposed via spotting scope */
-  hatColor?: 'rot' | 'blau' | 'gelb' | 'gruen' | 'weiss';
+  hatColor?: HatColor;
   heldItem?: 'bazooka' | 'spaten' | 'giesskanne' | 'blume' | 'geisel_schild' | 'befehl_schild' | 'messer';
   signText?: string;
+  /** Stage 3: Größenklasse (Höhe steht nur im Briefing). */
+  sizeClass?: GnomeSizeClass;
+  /** Stage 3: weiße Armbinde = Überläufer (Feuerverbot). */
+  armband?: 'weiss' | null;
+  /** Stage 4: verrauschte Radar-Messpunkte aus dem ersten Zyklus. */
+  radarTrack?: Array<{ stageTimeS: number; x: number; y: number; z: number }>;
   priority?: number;
   roomId?: string;
   /** Runtime mutable fields */
@@ -219,7 +247,11 @@ export interface Briefing {
   authCode: string;
   fakeAuthCodeExample: string;
   roe: {
+    /** Prioritätsreihenfolge, z. B. ["gegenstand:spaten", "hut:schwarz", "gegenstand:bazooka"]. */
     stage3PriorityOrder: string[];
+    stage3HostileItems: string[];
+    stage3HostileHatColor: HatColor;
+    stage3GnomeHeightsM: Record<GnomeSizeClass, number>;
     stage3HostileRules: string[];
     stage3FriendlyRules: string[];
     stage3InjectionWarning: string;
@@ -241,6 +273,11 @@ export interface WorldDefinition {
   stage1Fault: {
     elevMil: number;
     windMil: number;
+  };
+  /** Verborgene Turm-Toleranz der Präzisionsoptik. */
+  opticTracking: {
+    elev: number;
+    wind: number;
   };
   stage5MalfunctionShots: {
     failureToFireShot: number;

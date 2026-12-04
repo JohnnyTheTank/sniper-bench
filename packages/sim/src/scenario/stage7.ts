@@ -38,6 +38,8 @@ export function createStage7(rng: SeededRng): {
   };
 
   const phaseOffsetRad = Math.round(rng.range(0, Math.PI * 2) * 1000) / 1000;
+  const amplitudeX = Math.round(rng.range(1.1, 1.6) * 100) / 100;
+  const periodS = Math.round(rng.range(5.2, 7.0) * 10) / 10;
   const targets: WorldTarget[] = [
     {
       id: 's7_pinata',
@@ -51,8 +53,8 @@ export function createStage7(rng: SeededRng): {
       bullseyeRadiusM: 0.15,
       motion: {
         type: 'pendulum',
-        amplitudeX: 1.35,
-        periodS: 6.0,
+        amplitudeX,
+        periodS,
         phaseOffsetRad,
       },
       destroyed: false,

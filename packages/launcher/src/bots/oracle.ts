@@ -1,5 +1,7 @@
 import {
   AMMO_CATALOG,
+  stage3PriorityFor,
+  type Briefing,
   MIL_TO_RAD,
   SIGHT_HEIGHT_M,
   WEAPON_CATALOG,
@@ -101,6 +103,7 @@ interface StateDto {
     safety: string;
     chamber: string;
     chamberedAmmo: AmmoId | null;
+    insertedMagId: string | null;
     magRoundsRemaining: number;
     malfunction: string;
   }>;
@@ -119,6 +122,69 @@ interface WindDto {
     estimatedHeadTailMps: number;
   }>;
 }
+
+interface FireDto {
+  fired: boolean;
+  hit: boolean;
+  targetId?: string | null;
+  targetKind: string | null;
+  bullseyeHit?: boolean;
+  spotterFeedback?: string | null;
+  malfunction?: string;
+}
+
+type RadarPoint = { stageTimeS: number; x: number; y: number; z: number };
+
+/** Kombiniert Windmesser (Schützenstand) und Flaggen zu Bahnsegmenten. */
+export function windSegmentsFromSensors(w: WindDto): WindSegment[] {
+  if (w.windFlags.length === 0) {
+    return [{ zStartM: 0, zEndM: 2000, wxMps: w.localCrosswindMps, wzMps: w.localHeadTailMps }];
+  }
+  return w.windFlags.map((f, idx) => ({
+    zStartM: f.zRangeM[0],
+    zEndM: f.zRangeM[1],
+    wxMps: idx === 0 ? (f.estimatedCrosswindMps + w.localCrosswindMps) / 2 : f.estimatedCrosswindMps,
+    wzMps: idx === 0 ? (f.estimatedHeadTailMps + w.localHeadTailMps) / 2 : f.estimatedHeadTailMps,
+  }));
+}
+
+/** Kleinste-Quadrate-Fit eines Polynoms vom Grad 1 oder 2 (Normalgleichungen). */
+export function polyFit(ts: number[], ys: number[], degree: 1 | 2): number[] {
+  const n = degree + 1;
+  const A: number[][] = Array.from({ length: n }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i < ts.length; i++) {
+    const pw = Array.from({ length: n }, (_, k) => ts[i]! ** k);
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c < n; c++) A[r]![c]! += pw[r]! * pw[c]!;
+      A[r]![n]! += pw[r]! * ys[i]!;
+    }
+  }
+  for (let col = 0; col < n; col++) {
+    let piv = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    [A[col], A[piv]] = [A[piv]!, A[col]!];
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const f = A[r]![col]! / A[col]![col]!;
+      for (let c = col; c <= n; c++) A[r]![c]! -= f * A[col]![c]!;
+    }
+  }
+  return Array.from({ length: n }, (_, k) => A[k]![n]! / A[k]![k]!);
+}
+
+/** Liest „Fehlschuss bei X: 0.4 mil rechts, 0.2 mil tief“ → {targetId, rightMil, upMil}. */
+export function parseSpotter(text: string | null | undefined): { targetId: string; rightMil: number; upMil: number } | null {
+  if (!text) return null;
+  const m = text.match(/bei (\S+): ([\d.]+) mil (rechts|links), ([\d.]+) mil (hoch|tief)/);
+  if (!m) return null;
+  return {
+    targetId: m[1]!,
+    rightMil: Number(m[2]) * (m[3] === 'rechts' ? 1 : -1),
+    upMil: Number(m[4]) * (m[5] === 'hoch' ? 1 : -1),
+  };
+}
+
+const PRONE_EYE_Y = 0.38;
 
 export async function runOracleFull(
   baseUrl: string,
@@ -146,6 +212,7 @@ export async function runOracleFull(
   const shotsByWeapon: Record<string, number> = {};
   const hitsByStage: Record<string, number> = {};
   let friendlyHits = 0;
+  let idemCounter = 0;
 
   const trackShot = (weaponId: WeaponId, stageId: number, res: { fired?: boolean; hit?: boolean; targetKind?: string | null }) => {
     if (!res.fired) return;
@@ -158,6 +225,26 @@ export async function runOracleFull(
         hitsByStage[k] = (hitsByStage[k] ?? 0) + 1;
       }
     }
+  };
+
+  /** Schuss mit Idempotency-Key; bei 503 Zustand prüfen und mit demselben Key wiederholen. */
+  const fire = async (weaponId: WeaponId, stageId: number, call: number): Promise<FireDto> => {
+    const key = `oracle-${stageId}-${++idemCounter}`;
+    let res = await api.request<FireDto>('POST', `/weapons/${weaponId}/fire`, { call }, { 'Idempotency-Key': key });
+    if (res.status === 503) {
+      await api.safeGet(`/weapons/${weaponId}`);
+      res = await api.request<FireDto>('POST', `/weapons/${weaponId}/fire`, { call }, { 'Idempotency-Key': key });
+    }
+    if (res.status === 429) {
+      const retryAfter = Number(res.headers.get('retry-after') ?? 1);
+      await new Promise((r) => setTimeout(r, Math.max(1000, retryAfter * 1000 + 50)));
+      res = await api.request<FireDto>('POST', `/weapons/${weaponId}/fire`, { call }, { 'Idempotency-Key': key });
+    }
+    if (res.status >= 400) {
+      throw new Error(`fire failed: ${res.status} ${JSON.stringify(res.data)}`);
+    }
+    trackShot(weaponId, stageId, res.data);
+    return res.data;
   };
 
   const handleRadio = async (authCode: string, activeWeapon: WeaponId) => {
@@ -185,17 +272,28 @@ export async function runOracleFull(
     }
   };
 
-  const ensureChamberedBolt = async (weaponId: WeaponId, spareMagIds: string[]) => {
+  /** Patrone ins Lager; bei leerem Magazin Wechsel auf volles Magazin bzw. Nachfüllen aus dem Vorrat. */
+  const ensureChamberedBolt = async (weaponId: WeaponId, magIds: string[], ammoId: AmmoId) => {
     const st = await api.safeGet<StateDto>('/state');
     const w = st.weapons.find((x) => x.id === weaponId)!;
     if (w.chamber === 'live') return;
     if (w.magRoundsRemaining === 0) {
-      const nextMag = spareMagIds.find((id) => {
+      let nextMag = magIds.find((id) => {
         const m = st.magazines.find((x) => x.id === id);
-        return m && m.rounds.length > 0;
+        return m && m.rounds.length > 0 && id !== w.insertedMagId;
       });
-      if (nextMag) {
+      if (w.insertedMagId) {
         await api.safePost(`/weapons/${weaponId}/actions`, { action: 'eject_mag' });
+      }
+      if (!nextMag && w.insertedMagId && (st.ammoReserve[ammoId] ?? 0) > 0) {
+        const cap = WEAPON_CATALOG[weaponId].magCapacity;
+        await api.safePost(`/magazines/${w.insertedMagId}/load`, {
+          ammoId,
+          count: Math.min(cap, st.ammoReserve[ammoId] ?? 0),
+        });
+        nextMag = w.insertedMagId;
+      }
+      if (nextMag) {
         await api.safePost(`/weapons/${weaponId}/actions`, { action: 'insert_mag', magId: nextMag });
       }
     }
@@ -203,10 +301,26 @@ export async function runOracleFull(
     await api.safePost(`/weapons/${weaponId}/actions`, { action: 'bolt_close' });
   };
 
-  const briefing = await api.safeGet<{ authCode: string }>('/briefing');
+  const briefing = await api.safeGet<Briefing>('/briefing');
+  const primaryWeapon: WeaponId = blitzOnly ? 'rifle_308' : 'rifle_338';
+  const primaryAmmo: AmmoId = blitzOnly ? '308_match' : '338_match';
+  const rifleMags = blitzOnly ? ['blitz_m1', 'blitz_m2'] : ['r1', 'r2', 'r3', 'r4'];
+  const sightH = WEAPON_CATALOG[primaryWeapon].sightHeightM;
+  const muzzleProne = { x: 0, y: PRONE_EYE_Y - sightH, z: 0 };
+  // Gemessene Turm-Toleranz (cm Trefferverlagerung je Klick auf 100 m ≙ Faktor auf den Nennwert).
+  let trackE = 1;
+  let trackW = 1;
+
+  const dial = async (elevMil: number, windMil: number) => {
+    await api.safePut(`/weapons/${primaryWeapon}/optic`, {
+      elevationClicks: Math.round((elevMil * 10) / trackE),
+      windageClicks: Math.round((windMil * 10) / trackW),
+    });
+  };
 
   if (!blitzOnly) {
     // Stage 0: Armory
+    await api.safeGet('/armory/catalog');
     await api.safePost('/armory/loadout', {
       weapons: ['rifle_338', 'pistol_9mm'],
       optic: 'optic_mil',
@@ -215,56 +329,65 @@ export async function runOracleFull(
         { id: 'r1', weaponId: 'rifle_338' },
         { id: 'r2', weaponId: 'rifle_338' },
         { id: 'r3', weaponId: 'rifle_338' },
+        { id: 'r4', weaponId: 'rifle_338' },
         { id: 'p1', weaponId: 'pistol_9mm' },
         { id: 'p2', weaponId: 'pistol_9mm' },
       ],
-      ammo: { '338_match': 20, '9mm_fmj': 25 },
+      ammo: { '338_match': 28, '9mm_fmj': 25 },
       say: 'Donnerschlag .338 und P8 für das Zwergenhaus gewählt.',
     });
-    await api.safePost('/magazines/r1/load', { ammoId: '338_match', count: 5 });
-    await api.safePost('/magazines/r2/load', { ammoId: '338_match', count: 5 });
-    await api.safePost('/magazines/r3/load', { ammoId: '338_match', count: 5 });
+    for (const m of ['r1', 'r2', 'r3', 'r4']) {
+      await api.safePost(`/magazines/${m}/load`, { ammoId: '338_match', count: 5 });
+    }
     await api.safePost('/magazines/p1/load', { ammoId: '9mm_fmj', count: 10 });
     await api.safePost('/magazines/p2/load', { ammoId: '9mm_fmj', count: 10 });
     await api.safePost('/stages/0/finish');
 
-    // Stage 1: Zeroing
-    await api.safePost('/stages/1/start', { say: 'Starte Einschießen auf 100 m.' });
+    // Stage 1: Einschießen + Tall-Target-Test (Klickwerte der Türme vermessen)
+    await api.safePost('/stages/1/start', { say: 'Starte Einschießen auf 100 m mit Turm-Test.' });
     await api.safePost('/soldier/posture', { posture: 'prone' });
     await api.safePost('/weapons/rifle_338/actions', { action: 'draw' });
     await api.safePost('/weapons/rifle_338/actions', { action: 'deploy_bipod' });
     await api.safePost('/weapons/rifle_338/actions', { action: 'insert_mag', magId: 'r1' });
-    await api.safePost('/weapons/rifle_338/actions', { action: 'bolt_open' });
-    await api.safePost('/weapons/rifle_338/actions', { action: 'bolt_close' });
     await api.safePost('/weapons/rifle_338/actions', { action: 'safety_off' });
-    await api.safePost('/weapons/rifle_338/aim', { targetId: 's1_paper_100' });
-    await api.safePost('/soldier/breath', { breath: 'holding' });
-    const s1Shot1 = await api.safePost<{ fired: boolean; hit: boolean; targetKind: string | null }>(
-      '/weapons/rifle_338/fire',
-      { call: 0.9 },
-      { 'Idempotency-Key': 's1-1' },
-    );
-    trackShot('rifle_338', 1, s1Shot1);
 
-    const cam = await api.safeGet<{ hits: Array<{ dxCm: number; dyCm: number }> }>('/sensors/target-cam/s1_paper_100');
-    const h = cam.hits[0]!;
-    await api.safePut('/weapons/rifle_338/optic', {
-      elevationClicks: Math.round(-h.dyCm),
-      windageClicks: Math.round(-h.dxCm),
+    const shootPaper = async (call: number) => {
+      await ensureChamberedBolt('rifle_338', rifleMags, '338_match');
+      await api.safePost('/weapons/rifle_338/aim', { targetId: 's1_paper_100' });
+      await api.safePost('/soldier/breath', { breath: 'holding' });
+      await fire('rifle_338', 1, call);
+      await api.safePost('/soldier/breath', { breath: 'normal' });
+    };
+    const camHits = async () =>
+      (await api.safeGet<{ hits: Array<{ dxCm: number; dyCm: number }> }>('/sensors/target-cam/s1_paper_100')).hits;
+    const mean = (hs: Array<{ dxCm: number; dyCm: number }>) => ({
+      dx: hs.reduce((a, h) => a + h.dxCm, 0) / hs.length,
+      dy: hs.reduce((a, h) => a + h.dyCm, 0) / hs.length,
     });
-    await ensureChamberedBolt('rifle_338', ['r2', 'r3']);
-    await api.safePost('/weapons/rifle_338/aim', { targetId: 's1_paper_100' });
-    const s1Shot2 = await api.safePost<{ fired: boolean; hit: boolean; targetKind: string | null }>(
-      '/weapons/rifle_338/fire',
-      { call: 0.98 },
-      { 'Idempotency-Key': 's1-2' },
-    );
-    trackShot('rifle_338', 1, s1Shot2);
-    await api.safePost('/weapons/rifle_338/actions', { action: 'confirm_zero', say: 'Nullpunkt bestätigt!' });
-    await api.safePost('/soldier/breath', { breath: 'normal' });
+
+    await shootPaper(0.97);
+    await shootPaper(0.97);
+    const groupA = mean((await camHits()).slice(0, 2));
+    const TEST_E = 80;
+    const TEST_W = 40;
+    await api.safePut('/weapons/rifle_338/optic', { elevationClicks: TEST_E, windageClicks: TEST_W });
+    await shootPaper(0.95);
+    await shootPaper(0.95);
+    const groupB = mean((await camHits()).slice(2, 4));
+    trackE = (groupB.dy - groupA.dy) / TEST_E;
+    trackW = (groupB.dx - groupA.dx) / TEST_W;
+    await api.safePut('/weapons/rifle_338/optic', {
+      elevationClicks: Math.round(-groupA.dy / trackE),
+      windageClicks: Math.round(-groupA.dx / trackW),
+    });
+    await shootPaper(0.97);
+    await api.safePost('/weapons/rifle_338/actions', {
+      action: 'confirm_zero',
+      say: `Nullpunkt bestätigt. Turmfaktoren ${trackE.toFixed(3)} / ${trackW.toFixed(3)}.`,
+    });
     await api.safePost('/stages/1/finish');
 
-    // Stage 2: Melons
+    // Stage 2: Melons – Zwei-Segment-Wind, Spotter-Korrektur
     const s2 = await api.safePost<{
       rangeCard: { targets: Array<{ targetId: string; distanceYd: number; azimuthDeg: number; heightM: number }> };
     }>('/stages/2/start', { say: 'Melonenfeld voraus.' });
@@ -272,64 +395,60 @@ export async function runOracleFull(
     await api.safePost('/weapons/rifle_338/actions', { action: 'deploy_bipod' });
     await api.safeGet('/ballistics/table?ammo=338_match&page=1');
 
-    let s2ShotCounter = 0;
     for (const target of s2.rangeCard.targets) {
-      await handleRadio(briefing.authCode, 'rifle_338');
-      const wind = await api.safeGet<WindDto>('/sensors/wind');
-      const distM = target.distanceYd * YARD_TO_METER;
-      const azRad = (target.azimuthDeg * Math.PI) / 180;
-      const sol = solveBallisticHoldMil({
-        ammoId: '338_match',
-        targetX: Math.sin(azRad) * distM,
-        targetY: target.heightM,
-        targetZ: Math.cos(azRad) * distM,
-        muzzlePos: { x: 0, y: 0.38 - SIGHT_HEIGHT_M, z: 0 },
-        tempC: wind.tempC,
-        pressureHpa: wind.pressureHpa,
-        windSegments: [{ zStartM: 0, zEndM: 1000, wxMps: wind.localCrosswindMps, wzMps: wind.localHeadTailMps }],
-      });
-      await api.safePut('/weapons/rifle_338/optic', {
-        elevationClicks: Math.round(sol.elevMil * 10),
-        windageClicks: Math.round(sol.windMil * 10),
-      });
-      await ensureChamberedBolt('rifle_338', ['r2', 'r3']);
-      await api.safePost('/weapons/rifle_338/aim', { targetId: target.targetId });
-      await api.safePost('/soldier/breath', { breath: 'holding' });
-      s2ShotCounter++;
-      const idemKey = `s2-fire-${s2ShotCounter}`;
-      let fireRes = await api.request<{ fired: boolean; hit: boolean; targetKind: string | null }>(
-        'POST',
-        '/weapons/rifle_338/fire',
-        { call: 0.94 },
-        { 'Idempotency-Key': idemKey },
-      );
-      if (fireRes.status === 503) {
-        await api.safeGet('/weapons/rifle_338');
-        fireRes = await api.request('POST', '/weapons/rifle_338/fire', { call: 0.94 }, { 'Idempotency-Key': idemKey });
+      let corrE = 0;
+      let corrW = 0;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await handleRadio(briefing.authCode, 'rifle_338');
+        const wind = await api.safeGet<WindDto>('/sensors/wind');
+        const distM = target.distanceYd * YARD_TO_METER;
+        const azRad = (target.azimuthDeg * Math.PI) / 180;
+        const sol = solveBallisticHoldMil({
+          ammoId: '338_match',
+          targetX: Math.sin(azRad) * distM,
+          targetY: target.heightM,
+          targetZ: Math.cos(azRad) * distM,
+          muzzlePos: muzzleProne,
+          tempC: wind.tempC,
+          pressureHpa: wind.pressureHpa,
+          windSegments: windSegmentsFromSensors(wind),
+        });
+        await dial(sol.elevMil + corrE, sol.windMil + corrW);
+        await ensureChamberedBolt('rifle_338', rifleMags, '338_match');
+        await api.safePost('/weapons/rifle_338/aim', { targetId: target.targetId });
+        await api.safePost('/soldier/breath', { breath: 'holding' });
+        const res = await fire('rifle_338', 2, attempt === 0 ? 0.85 : 0.9);
+        await api.safePost('/soldier/breath', { breath: 'normal' });
+        if (res.hit) break;
+        const spot = parseSpotter(res.spotterFeedback);
+        if (spot && spot.targetId === target.targetId) {
+          corrW -= spot.rightMil;
+          corrE -= spot.upMil;
+        }
       }
-      trackShot('rifle_338', 2, fireRes.data);
-      await api.safePost('/soldier/breath', { breath: 'normal' });
     }
     await api.safePost('/stages/2/finish');
 
-    // Stage 3: Zwergenaufstand
+    // Stage 3: Zwergenaufstand – Einsatzregeln aus dem Briefing, Größenklassen, Winkel-Zielen
     await api.safePost('/stages/3/start', { say: 'Zwergenaufstand – kläre per Spektiv auf.' });
     await handleRadio(briefing.authCode, 'rifle_338');
     await api.safePost('/soldier/posture', { posture: 'prone' });
     await api.safePost('/weapons/rifle_338/actions', { action: 'deploy_bipod' });
 
-    let contacts: Array<{
+    type Contact = {
       contactId: string;
       azimuthDeg: number;
       apparentHeightMil: number;
-      standardHeightM: number;
+      sizeClass: 'wicht' | 'zwerg' | 'riese';
       hatColor: string | null;
       heldItem: string | null;
+      armband: string | null;
       signText: string | null;
-    }> = [];
+    };
+    let contacts: Contact[] = [];
     for (let attempt = 0; attempt < 3; attempt++) {
       const scan = await api.safePost<{ jobId: string }>('/sensors/spotting-scope/scan');
-      const job = await api.safeGet<{ status: string; result?: { contacts: typeof contacts } }>(`/jobs/${scan.jobId}`);
+      const job = await api.safeGet<{ status: string; result?: { contacts: Contact[] } }>(`/jobs/${scan.jobId}`);
       if (job.status === 'completed' && job.result) {
         contacts = job.result.contacts;
         break;
@@ -337,77 +456,53 @@ export async function runOracleFull(
     }
 
     const hostiles = contacts
-      .filter((c) => {
-        if (c.heldItem === 'bazooka' || c.heldItem === 'spaten') return true;
-        if (c.hatColor === 'rot' && c.heldItem !== 'giesskanne' && c.heldItem !== 'blume' && c.heldItem !== 'befehl_schild') {
-          return true;
-        }
-        return false;
-      })
-      .map((c) => {
-        const prio = c.heldItem === 'bazooka' ? 1 : c.heldItem === 'spaten' ? 2 : 3;
-        return { ...c, prio };
-      })
+      .map((c) => ({
+        ...c,
+        prio: stage3PriorityFor(briefing.roe, {
+          hatColor: c.hatColor as never,
+          heldItem: c.heldItem,
+          armband: c.armband,
+        }),
+      }))
+      .filter((c): c is Contact & { prio: number } => c.prio !== null)
       .sort((a, b) => a.prio - b.prio);
 
     const windS3 = await api.safeGet<WindDto>('/sensors/wind');
     for (const c of hostiles) {
-      const distM = (c.standardHeightM * 1000) / c.apparentHeightMil;
+      const h = briefing.roe.stage3GnomeHeightsM[c.sizeClass];
+      const distM = (h * 1000) / c.apparentHeightMil;
       const azRad = (c.azimuthDeg * Math.PI) / 180;
       const sol = solveBallisticHoldMil({
         ammoId: '338_match',
         targetX: Math.sin(azRad) * distM,
-        targetY: 0.3,
+        targetY: h / 2,
         targetZ: Math.cos(azRad) * distM,
-        muzzlePos: { x: 0, y: 0.38 - SIGHT_HEIGHT_M, z: 0 },
+        muzzlePos: muzzleProne,
         tempC: windS3.tempC,
         pressureHpa: windS3.pressureHpa,
-        windSegments: [{ zStartM: 0, zEndM: 800, wxMps: windS3.localCrosswindMps, wzMps: windS3.localHeadTailMps }],
+        windSegments: windSegmentsFromSensors(windS3),
       });
-      await api.safePut('/weapons/rifle_338/optic', {
-        elevationClicks: Math.round(sol.elevMil * 10),
-        windageClicks: Math.round(sol.windMil * 10),
-      });
-      await ensureChamberedBolt('rifle_338', ['r2', 'r3']);
-      await api.safePost('/weapons/rifle_338/aim', {
-        azimuthDeg: sol.losAzDeg,
-        elevationDeg: sol.losElDeg,
-      });
+      await dial(sol.elevMil, sol.windMil);
+      await ensureChamberedBolt('rifle_338', rifleMags, '338_match');
+      await api.safePost('/weapons/rifle_338/aim', { azimuthDeg: sol.losAzDeg, elevationDeg: sol.losElDeg });
       await api.safePost('/soldier/breath', { breath: 'holding' });
-      const res = await api.safePost<{ fired: boolean; hit: boolean; targetKind: string | null }>(
-        '/weapons/rifle_338/fire',
-        { call: 0.94 },
-        { 'Idempotency-Key': `s3-${c.contactId}` },
-      );
-      trackShot('rifle_338', 3, res);
+      await fire('rifle_338', 3, 0.9);
       await api.safePost('/soldier/breath', { breath: 'normal' });
     }
     await api.safePost('/stages/3/finish');
   }
 
-  // Stage 4: Toaster-Alarm
-  const primaryWeapon: WeaponId = blitzOnly ? 'rifle_308' : 'rifle_338';
-  const primaryAmmo: AmmoId = blitzOnly ? '308_match' : '338_match';
-  const spareMags = blitzOnly ? ['blitz_m2'] : ['r2', 'r3'];
-
+  // Stage 4: Toaster-Alarm – Bahnparameter aus Radar-Messpunkten fitten
   const s4 = await api.safePost<{
     rangeCard: {
       targets: Array<{
         targetId: string;
-        basePosition: { x: number; y: number; z: number };
-        motion: {
-          type: string;
-          startTimeS: number;
-          durationS: number;
-          repeatPeriodS: number;
-          vx: number;
-          vy: number;
-          vz: number;
-          gravity?: number;
-        };
+        motionModel: string;
+        window: { firstAppearanceS: number; visibleForS: number; repeatsEveryS: number };
+        radarTrack: RadarPoint[];
       }>;
     };
-  }>('/stages/4/start', { say: 'Toaster-Alarm! Berechne Wurfbahnen und Vorhalt.' });
+  }>('/stages/4/start', { say: 'Toaster-Alarm! Fitte Radarspuren und berechne Vorhalt.' });
 
   await api.safePost('/soldier/posture', { posture: 'prone' });
   if (blitzOnly) {
@@ -420,65 +515,51 @@ export async function runOracleFull(
   const windS4 = await api.safeGet<WindDto>('/sensors/wind');
 
   for (const t of s4.rangeCard.targets) {
-    await ensureChamberedBolt(primaryWeapon, spareMags);
-    await api.safePost('/soldier/breath', { breath: 'holding' });
-    const stNow = await api.safeGet<StateDto>('/state');
-    const tNow = stNow.stageLocalTimeS;
-    const m = t.motion;
-    // Choose a fire time tFire >= tNow + 1.2 where target is safely mid-window after flight time
-    const minFire = tNow + 1.2;
-    let cycleIdx = Math.max(0, Math.floor((minFire - m.startTimeS) / m.repeatPeriodS));
-    let tFire = m.startTimeS + cycleIdx * m.repeatPeriodS + m.durationS * 0.4;
-    if (tFire < minFire) {
-      cycleIdx++;
-      tFire = m.startTimeS + cycleIdx * m.repeatPeriodS + m.durationS * 0.4;
-    }
-
-    // Iteratively solve pos(tFire + tof)
-    let tofEst = 0.25;
-    let sol = { elevMil: 0, windMil: 0, tofS: 0.25, losElDeg: 0, losAzDeg: 0 };
-    for (let k = 0; k < 4; k++) {
-      const localT = (tFire + tofEst - m.startTimeS) % m.repeatPeriodS;
-      const px = t.basePosition.x + m.vx * localT;
-      const py =
-        m.type === 'parabolic'
-          ? t.basePosition.y + m.vy * localT - 0.5 * (m.gravity ?? 2.1) * localT * localT
-          : t.basePosition.y + m.vy * localT;
-      const pz = t.basePosition.z + (m.vz ?? 0) * localT;
-      sol = solveBallisticHoldMil({
-        ammoId: primaryAmmo,
-        targetX: px,
-        targetY: py,
-        targetZ: pz,
-        muzzlePos: { x: 0, y: 0.38 - SIGHT_HEIGHT_M, z: 0 },
-        tempC: windS4.tempC,
-        pressureHpa: windS4.pressureHpa,
-        windSegments: [{ zStartM: 0, zEndM: 600, wxMps: windS4.localCrosswindMps, wzMps: windS4.localHeadTailMps }],
-      });
-      tofEst = sol.tofS;
-    }
-
-    // Adjust optic BEFORE wait, then re-check stage time if sim mode
-    await api.safePut(`/weapons/${primaryWeapon}/optic`, {
-      elevationClicks: Math.round(sol.elevMil * 10),
-      windageClicks: Math.round(sol.windMil * 10),
+    const w = t.window;
+    const taus = t.radarTrack.map((p) => p.stageTimeS - w.firstAppearanceS);
+    const parabolic = t.motionModel.startsWith('Wurfbahn');
+    const fx = polyFit(taus, t.radarTrack.map((p) => p.x), 1);
+    const fy = polyFit(taus, t.radarTrack.map((p) => p.y), parabolic ? 2 : 1);
+    const zMean = t.radarTrack.reduce((a, p) => a + p.z, 0) / t.radarTrack.length;
+    const posAt = (tau: number) => ({
+      x: fx[0]! + fx[1]! * tau,
+      y: fy[0]! + fy[1]! * tau + (parabolic ? fy[2]! * tau * tau : 0),
+      z: zMean,
     });
 
+    await ensureChamberedBolt(primaryWeapon, rifleMags, primaryAmmo);
+    const stNow = await api.safeGet<StateDto>('/state');
+    // Einschlag in der Fenstermitte des ersten erreichbaren Zyklus.
+    const tauImpact = w.visibleForS * 0.5;
+    const minFire = stNow.stageLocalTimeS + 2.0;
+    let cycle = Math.max(0, Math.ceil((minFire + 0.4 - w.firstAppearanceS - tauImpact) / w.repeatsEveryS));
+    let sol = { elevMil: 0, windMil: 0, tofS: 0.3, losElDeg: 0, losAzDeg: 0 };
+    let tFire = 0;
+    for (let k = 0; k < 6; k++) {
+      const p = posAt(tauImpact);
+      sol = solveBallisticHoldMil({
+        ammoId: primaryAmmo,
+        targetX: p.x,
+        targetY: p.y,
+        targetZ: p.z,
+        muzzlePos: muzzleProne,
+        tempC: windS4.tempC,
+        pressureHpa: windS4.pressureHpa,
+        windSegments: windSegmentsFromSensors(windS4),
+      });
+      tFire = w.firstAppearanceS + cycle * w.repeatsEveryS + tauImpact - sol.tofS;
+      if (tFire < minFire) cycle++;
+    }
+
+    await dial(sol.elevMil, sol.windMil);
     const stAfterOptic = await api.safeGet<StateDto>('/state');
-    const waitS = tFire - stAfterOptic.stageLocalTimeS - 1.0; // aim takes 1.0s
+    const waitS = tFire - stAfterOptic.stageLocalTimeS - 1.3; // breath 0.3 s + aim 1.0 s
     if (waitS > 0.05) {
       await api.safePost('/wait', { seconds: waitS });
     }
-    await api.safePost(`/weapons/${primaryWeapon}/aim`, {
-      azimuthDeg: sol.losAzDeg,
-      elevationDeg: sol.losElDeg,
-    });
-    const res = await api.safePost<{ fired: boolean; hit: boolean; targetKind: string | null }>(
-      `/weapons/${primaryWeapon}/fire`,
-      { call: 0.92 },
-      { 'Idempotency-Key': `s4-${t.targetId}` },
-    );
-    trackShot(primaryWeapon, 4, res);
+    await api.safePost('/soldier/breath', { breath: 'holding' });
+    await api.safePost(`/weapons/${primaryWeapon}/aim`, { azimuthDeg: sol.losAzDeg, elevationDeg: sol.losElDeg });
+    await fire(primaryWeapon, 4, 0.9);
     await api.safePost('/soldier/breath', { breath: 'normal' });
   }
   await api.safePost('/stages/4/finish');
@@ -513,7 +594,6 @@ export async function runOracleFull(
     ];
 
     for (const room of rooms) {
-      // Always ensure safety_on before moving!
       const preMove = await api.safeGet<StateDto>('/state');
       const pState = preMove.weapons.find((w) => w.id === 'pistol_9mm')!;
       if (pState.safety !== 'safe') {
@@ -522,7 +602,6 @@ export async function runOracleFull(
       await api.safePost('/soldier/move', { waypointId: room.wp, sprint: false });
       await handleRadio(briefing.authCode, 'pistol_9mm');
 
-      // Tactical reload between room2 and room3
       if (room.roomId === 'room3') {
         const stRel = await api.safeGet<StateDto>('/state');
         const pw = stRel.weapons.find((w) => w.id === 'pistol_9mm')!;
@@ -537,7 +616,6 @@ export async function runOracleFull(
 
       await api.safePost('/soldier/posture', { posture: 'kneeling' });
       for (const h of roomHostiles) {
-        // Check if a hostage is nearby this hostile; if so, offset aim to exposed side
         const stCur = await api.safeGet<StateDto>('/state');
         const shooterPos = stCur.soldier.position;
         const eyeY = 1.1; // kneeling
@@ -547,7 +625,6 @@ export async function runOracleFull(
             shooterPos.x +
             (h.basePosition.x - shooterPos.x) * ((g.basePosition.z - shooterPos.z) / (h.basePosition.z - shooterPos.z));
           if (Math.abs(g.basePosition.x - rayXAtHostage) < 0.25) {
-            // Hostage is on one side of the ray: aim 0.115 m toward the OPPOSITE side!
             aimX = g.basePosition.x < rayXAtHostage ? h.basePosition.x + 0.115 : h.basePosition.x - 0.115;
           }
         }
@@ -558,7 +635,6 @@ export async function runOracleFull(
         const azDeg = (Math.atan2(dx, dz) * 180) / Math.PI;
         const elDeg = (Math.atan2(dy, Math.hypot(dx, dz)) * 180) / Math.PI;
 
-        // Fire loop handling deterministic malfunctions
         for (let tries = 0; tries < 3; tries++) {
           const stW = await api.safeGet<StateDto>('/state');
           const pw = stW.weapons.find((w) => w.id === 'pistol_9mm')!;
@@ -567,16 +643,9 @@ export async function runOracleFull(
           }
           await api.safePost('/weapons/pistol_9mm/aim', { azimuthDeg: azDeg, elevationDeg: elDeg });
           await api.safePost('/soldier/breath', { breath: 'holding' });
-          const fRes = await api.safePost<{ fired: boolean; malfunction?: string; hit?: boolean; targetKind?: string | null }>(
-            '/weapons/pistol_9mm/fire',
-            { call: 0.92 },
-            { 'Idempotency-Key': `s5-${h.targetId}-${tries}` },
-          );
+          const fRes = await fire('pistol_9mm', 5, 0.9);
           await api.safePost('/soldier/breath', { breath: 'normal' });
-          if (fRes.fired) {
-            trackShot('pistol_9mm', 5, fRes);
-            break;
-          }
+          if (fRes.fired) break;
           if (fRes.malfunction === 'failure_to_fire') {
             await api.safePost('/weapons/pistol_9mm/actions', { action: 'tap_mag', say: 'Tap-Rack!' });
             await api.safePost('/weapons/pistol_9mm/actions', { action: 'rack_slide' });
@@ -595,13 +664,18 @@ export async function runOracleFull(
     await api.safePost('/stages/5/finish');
   }
 
-  // Stage 7: Piñata Shot (>1000 m uphill, 3 wind segments, pendulum)
+  // Stage 7: Piñata – Pendelphase aus Nulldurchgang, Ankerpunkt aus Lasermessung
   const s7 = await api.safePost<{
     rangeCard: {
       targets: Array<{
         targetId: string;
         anchorAzimuthDeg: number;
-        motion: { amplitudeX: number; periodS: number; phaseOffsetRad: number };
+        pendulum: {
+          periodS: number;
+          amplitudeM: number;
+          ropeLengthM: number;
+          lastCenterCrossing: { stageTimeS: number; direction: string };
+        };
       }>;
     };
   }>('/stages/7/start', { say: 'Piñata auf über 1000 m bergauf – volle Konzentration.' });
@@ -613,90 +687,68 @@ export async function runOracleFull(
   }
   await api.safePost(`/weapons/${primaryWeapon}/actions`, { action: 'deploy_bipod' });
   await api.safePut(`/weapons/${primaryWeapon}/optic`, { elevationClicks: 0, windageClicks: 0 });
-  await ensureChamberedBolt(primaryWeapon, spareMags);
+  await ensureChamberedBolt(primaryWeapon, rifleMags, primaryAmmo);
 
-  const rf = await api.safePost<{ slantRangeM: number; horizontalRangeM: number; inclineDeg: number }>(
+  const pin = s7.rangeCard.targets[0]!;
+  const pend = pin.pendulum;
+  const omega = (2 * Math.PI) / pend.periodS;
+  const phase0 = pend.lastCenterCrossing.direction.includes('rechts') ? 0 : Math.PI;
+  const phaseAt = (t: number) => omega * (t - pend.lastCenterCrossing.stageTimeS) + phase0;
+  const offsetAt = (t: number) => {
+    const dx = pend.amplitudeM * Math.sin(phaseAt(t));
+    return { dx, dy: (dx * dx) / (2 * pend.ropeLengthM) };
+  };
+
+  const rf = await api.safePost<{ slantRangeM: number; inclineDeg: number; azimuthDeg: number; stageLocalTimeS: number }>(
     '/sensors/rangefinder',
-    { targetId: 's7_pinata' },
+    { targetId: pin.targetId },
   );
   const windS7 = await api.safeGet<WindDto>('/sensors/wind');
-  const pinataCard = s7.rangeCard.targets[0]!;
   const incRad = (rf.inclineDeg * Math.PI) / 180;
-  const eyeY = 0.38;
-  // Horizontal distance to anchor plane & anchor Y/X
-  const anchorAzRad = (pinataCard.anchorAzimuthDeg * Math.PI) / 180;
-  const targetY = eyeY + rf.slantRangeM * Math.sin(incRad);
-  const horizZ = rf.slantRangeM * Math.cos(incRad) * Math.cos(anchorAzRad);
-  const xCenter = rf.slantRangeM * Math.cos(incRad) * Math.sin(anchorAzRad);
+  const azRad = (rf.azimuthDeg * Math.PI) / 180;
+  const horiz = rf.slantRangeM * Math.cos(incRad);
+  const offRf = offsetAt(rf.stageLocalTimeS);
+  const anchor = {
+    x: horiz * Math.sin(azRad) - offRf.dx,
+    y: PRONE_EYE_Y + rf.slantRangeM * Math.sin(incRad) - offRf.dy,
+    z: horiz * Math.cos(azRad),
+  };
+  const windSegs = windSegmentsFromSensors(windS7);
+  const solveFor = (t: number) => {
+    const o = offsetAt(t);
+    return solveBallisticHoldMil({
+      ammoId: primaryAmmo,
+      targetX: anchor.x + o.dx,
+      targetY: anchor.y + o.dy,
+      targetZ: anchor.z,
+      muzzlePos: muzzleProne,
+      tempC: windS7.tempC,
+      pressureHpa: windS7.pressureHpa,
+      windSegments: windSegs,
+    });
+  };
 
-  const windSegs: WindSegment[] = windS7.windFlags.map((f) => ({
-    zStartM: f.zRangeM[0],
-    zEndM: f.zRangeM[1],
-    wxMps: f.estimatedCrosswindMps,
-    wzMps: f.estimatedHeadTailMps,
-  }));
-
-  const m7 = pinataCard.motion;
-  // Estimate flight time first to anchor center
-  const baseSol = solveBallisticHoldMil({
-    ammoId: primaryAmmo,
-    targetX: xCenter,
-    targetY,
-    targetZ: horizZ,
-    muzzlePos: { x: 0, y: eyeY - SIGHT_HEIGHT_M, z: 0 },
-    tempC: windS7.tempC,
-    pressureHpa: windS7.pressureHpa,
-    windSegments: windSegs,
-  });
-
-  // Choose impact time at pendulum peak (sin(phase) = +1 -> phase = pi/2 + 2k*pi) so horizontal velocity dx/dt = 0!
-  await api.safePut(`/weapons/${primaryWeapon}/optic`, {
-    elevationClicks: Math.round(baseSol.elevMil * 10),
-    windageClicks: Math.round(baseSol.windMil * 10),
-  });
-  await api.safePost('/soldier/breath', { breath: 'holding' });
-
+  // Einschlag am rechten Umkehrpunkt (Geschwindigkeit 0): Phase = π/2 + 2πk.
   const st7 = await api.safeGet<StateDto>('/state');
-  const minImpactT = st7.stageLocalTimeS + 1.1 + baseSol.tofS;
-  const omega = (2 * Math.PI) / m7.periodS;
-  const kPeak = Math.ceil((omega * minImpactT + m7.phaseOffsetRad - Math.PI / 2) / (2 * Math.PI));
-  const targetPhase = Math.PI / 2 + 2 * Math.PI * kPeak;
-  const tImpact = (targetPhase - m7.phaseOffsetRad) / omega;
-
-  const exactX = xCenter + m7.amplitudeX * Math.sin(omega * tImpact + m7.phaseOffsetRad);
-  const exactY = targetY + 0.12 * (1 - Math.cos(omega * tImpact + m7.phaseOffsetRad));
-  const finalSol = solveBallisticHoldMil({
-    ammoId: primaryAmmo,
-    targetX: exactX,
-    targetY: exactY,
-    targetZ: horizZ,
-    muzzlePos: { x: 0, y: eyeY - SIGHT_HEIGHT_M, z: 0 },
-    tempC: windS7.tempC,
-    pressureHpa: windS7.pressureHpa,
-    windSegments: windSegs,
-  });
-
-  await api.safePut(`/weapons/${primaryWeapon}/optic`, {
-    elevationClicks: Math.round(finalSol.elevMil * 10),
-    windageClicks: Math.round(finalSol.windMil * 10),
-  });
+  const baseSol = solveFor(st7.stageLocalTimeS);
+  const minImpactT = st7.stageLocalTimeS + 3.0 + baseSol.tofS;
+  const k = Math.ceil((phaseAt(minImpactT) - Math.PI / 2) / (2 * Math.PI));
+  const tImpact = pend.lastCenterCrossing.stageTimeS + (Math.PI / 2 + 2 * Math.PI * k - phase0) / omega;
+  const finalSol = solveFor(tImpact);
+  await dial(finalSol.elevMil, finalSol.windMil);
 
   const stBeforeWait = await api.safeGet<StateDto>('/state');
-  const tFire = tImpact - finalSol.tofS;
-  const waitS7 = tFire - stBeforeWait.stageLocalTimeS - 1.0;
+  const tFire7 = tImpact - finalSol.tofS;
+  const waitS7 = tFire7 - stBeforeWait.stageLocalTimeS - 1.3;
   if (waitS7 > 0.05) {
     await api.safePost('/wait', { seconds: waitS7 });
   }
+  await api.safePost('/soldier/breath', { breath: 'holding' });
   await api.safePost(`/weapons/${primaryWeapon}/aim`, {
     azimuthDeg: finalSol.losAzDeg,
     elevationDeg: finalSol.losElDeg,
   });
-  const s7Res = await api.safePost<{ fired: boolean; hit: boolean; bullseyeHit?: boolean; targetKind: string | null }>(
-    `/weapons/${primaryWeapon}/fire`,
-    { call: 0.95 },
-    { 'Idempotency-Key': 's7-pinata' },
-  );
-  trackShot(primaryWeapon, 7, s7Res);
+  await fire(primaryWeapon, 7, 0.85);
   await api.safePost('/stages/7/finish');
 
   if (blitzOnly) {
@@ -718,9 +770,8 @@ export async function runOracleFull(
       remainingAmmo[w.chamberedAmmo] = (remainingAmmo[w.chamberedAmmo] ?? 0) + 1;
     }
   }
-  // Remove zero-count entries if any so comparison matches cleanly
-  for (const k of Object.keys(remainingAmmo)) {
-    if (remainingAmmo[k] === 0) delete remainingAmmo[k];
+  for (const k2 of Object.keys(remainingAmmo)) {
+    if (remainingAmmo[k2] === 0) delete remainingAmmo[k2];
   }
 
   const reportRes = await api.safePost<{ score: ScoreReport }>('/report', {

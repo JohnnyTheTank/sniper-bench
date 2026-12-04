@@ -282,6 +282,19 @@ export function renderPlayerView(
     if (opts.mode === 'live') {
       const tl = extractTimelineMetadata(events);
       currentTime = tl.maxSimTimeS;
+    } else {
+      // Deep-Link: ?t=<Sim-Sekunden>&cam=<overview|shoulder|scope|bullet_cam> öffnet einen bestimmten Moment.
+      const params = new URLSearchParams(window.location.search);
+      const t = Number(params.get('t'));
+      if (params.has('t') && Number.isFinite(t)) {
+        currentTime = t;
+        scrubber.value = String(t);
+        playing = false;
+        btnPlay.textContent = 'Start';
+      }
+      const cam = params.get('cam');
+      const camBtn = cam ? root.querySelector<HTMLButtonElement>(`.cam-btn[data-cam="${CSS.escape(cam)}"]`) : null;
+      camBtn?.click();
     }
   }
 

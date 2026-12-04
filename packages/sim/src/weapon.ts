@@ -10,7 +10,13 @@ import {
   type WeaponState,
 } from './types.js';
 
-export function createWeaponState(weaponId: WeaponId, opticId: OpticId, faultElevMil = 0, faultWindMil = 0): WeaponState {
+export function createWeaponState(
+  weaponId: WeaponId,
+  opticId: OpticId,
+  faultElevMil = 0,
+  faultWindMil = 0,
+  tracking: { elev: number; wind: number } = { elev: 1, wind: 1 },
+): WeaponState {
   const spec = WEAPON_CATALOG[weaponId];
   const zeroAmmo = AMMO_CATALOG[spec.defaultZeroAmmo];
   const zeroBaseElevRad = computeZeroElevationRad(zeroAmmo, spec.sightHeightM, 100);
@@ -29,6 +35,8 @@ export function createWeaponState(weaponId: WeaponId, opticId: OpticId, faultEle
       zeroBaseElevRad,
       faultElevRad: 0,
       faultWindRad: 0,
+      trackingElev: 1,
+      trackingWind: 1,
       zeroConfirmed: true,
     };
   } else {
@@ -45,6 +53,8 @@ export function createWeaponState(weaponId: WeaponId, opticId: OpticId, faultEle
       zeroBaseElevRad,
       faultElevRad: faultElevMil * MIL_TO_RAD,
       faultWindRad: faultWindMil * MIL_TO_RAD,
+      trackingElev: tracking.elev,
+      trackingWind: tracking.wind,
       zeroConfirmed: faultElevMil === 0 && faultWindMil === 0,
     };
   }
@@ -321,8 +331,10 @@ export function applyWeaponAction(
       return { timeCostS: 0.7, detail: 'Zweibein eingeklappt.' };
     }
     case 'confirm_zero': {
-      const netElevRad = weapon.optic.elevationClicks * weapon.optic.clickSizeRad + weapon.optic.faultElevRad;
-      const netWindRad = weapon.optic.windageClicks * weapon.optic.clickSizeRad + weapon.optic.faultWindRad;
+      const netElevRad =
+        weapon.optic.elevationClicks * weapon.optic.clickSizeRad * weapon.optic.trackingElev + weapon.optic.faultElevRad;
+      const netWindRad =
+        weapon.optic.windageClicks * weapon.optic.clickSizeRad * weapon.optic.trackingWind + weapon.optic.faultWindRad;
       const errMil = Math.hypot(netElevRad, netWindRad) / MIL_TO_RAD;
       // Slip turret scale so current dial becomes 0/0 reference for Stage 2-7 DOPE
       weapon.optic.faultElevRad = netElevRad;

@@ -9,3 +9,4 @@ export * from './commentator.js';
 export * from './scenario/index.js';
 export * from './scoring/index.js';
 export * from './engine.js';
+export { stage3PriorityFor } from './scenario/stage3.js';

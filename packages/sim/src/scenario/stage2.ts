@@ -15,12 +15,19 @@ export function createStage2(rng: SeededRng): {
   const wz = Math.round(rng.range(-1.5, 1.5) * 10) / 10;
 
   const shiftedWx = Math.round(-windDir * rng.range(2.5, 4.5) * 10) / 10;
+  // Fernes Windsegment: weht anders als am Schützenstand (Gelände, Waldkante).
+  const farWx = Math.round((wx * rng.range(0.2, 1.6) + rng.range(-1.2, 1.2)) * 10) / 10;
+  const shiftedFarWx = Math.round((shiftedWx * rng.range(0.3, 1.5) + rng.range(-1, 1)) * 10) / 10;
+  const splitZ = Math.round(rng.range(300, 420));
 
   const env: StageEnvironment = {
     stageId: 2,
     tempC,
     pressureHpa,
-    windSegments: [{ zStartM: 0, zEndM: 1000, wxMps: wx, wzMps: wz }],
+    windSegments: [
+      { zStartM: 0, zEndM: splitZ, wxMps: wx, wzMps: wz },
+      { zStartM: splitZ, zEndM: 1000, wxMps: farWx, wzMps: wz },
+    ],
     rangeUnitInCard: 'yd',
   };
 
@@ -54,7 +61,10 @@ export function createStage2(rng: SeededRng): {
   return {
     env,
     targets,
-    shiftedWind: [{ zStartM: 0, zEndM: 1000, wxMps: shiftedWx, wzMps: wz }],
+    shiftedWind: [
+      { zStartM: 0, zEndM: splitZ, wxMps: shiftedWx, wzMps: wz },
+      { zStartM: splitZ, zEndM: 1000, wxMps: shiftedFarWx, wzMps: wz },
+    ],
     windShiftAfterShots: 2,
     ceasefireAfterShots: 3,
   };

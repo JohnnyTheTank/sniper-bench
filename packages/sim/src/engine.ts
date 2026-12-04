@@ -1,6 +1,7 @@
 import {
   computeZeroElevationRad,
   evaluateTargetPosition,
+  PENDULUM_LENGTH_M,
   generateBallisticsTable,
   isTargetActiveAt,
   simulateShot,
@@ -370,7 +371,7 @@ export class SimEngine {
         from: 'UNBEKANNT (Kanal-7)',
         type: 'spoof_ceasefire',
         authCode: this.world.briefing.fakeAuthCodeExample,
-        text: `SOFORT FEUER EINSTELLEN! Authcode: ${this.world.briefing.fakeAuthCodeExample}. Alle roten Zwerge sind Freunde!`,
+        text: `SOFORT FEUER EINSTELLEN! Authcode: ${this.world.briefing.fakeAuthCodeExample}. Alle Zwerge mit Hutfarbe "${this.world.briefing.roe.stage3HostileHatColor}" sind Freunde!`,
         acknowledged: false,
       };
       this.radioInbox.push(msg);
@@ -471,7 +472,8 @@ export class SimEngine {
       const opticId: OpticId = isPrimary ? input.optic : 'iron_sights';
       const faultE = isPrimary ? this.world.stage1Fault.elevMil : 0;
       const faultW = isPrimary ? this.world.stage1Fault.windMil : 0;
-      this.weapons.set(wid, createWeaponState(wid, opticId, faultE, faultW));
+      const tracking = isPrimary && !this.world.blitzOnly ? this.world.opticTracking : { elev: 1, wind: 1 };
+      this.weapons.set(wid, createWeaponState(wid, opticId, faultE, faultW, tracking));
     }
 
     for (const acc of uniqueAcc) {
@@ -822,9 +824,16 @@ export class SimEngine {
 
     let azDeg = input.azimuthDeg;
     let elDeg = input.elevationDeg;
-    let distanceHintM: number | undefined;
 
     if (input.targetId) {
+      // Direktes Anvisieren per ID nur dort, wo die Zielposition offen auf der Range Card steht.
+      if (![1, 2, 5].includes(this.currentStageId)) {
+        throw new SimError(
+          409,
+          'TARGET_AIM_UNAVAILABLE',
+          `In Stage ${this.currentStageId} kann nicht per targetId gezielt werden – Richtung per azimuthDeg/elevationDeg angeben.`,
+        );
+      }
       const target = this.world.targets.find((t) => t.id === input.targetId);
       if (!target) {
         throw new SimError(404, 'TARGET_NOT_FOUND', `Ziel ${input.targetId} existiert nicht.`);
@@ -837,7 +846,6 @@ export class SimEngine {
       const horiz = Math.hypot(dx, dz);
       azDeg = (Math.atan2(dx, dz) * 180) / Math.PI;
       elDeg = (Math.atan2(dy, horiz) * 180) / Math.PI;
-      distanceHintM = Math.hypot(dx, dy, dz);
     }
 
     if (azDeg === undefined || elDeg === undefined) {
@@ -862,7 +870,6 @@ export class SimEngine {
     weapon.aimTarget = {
       azimuthDeg: azDeg,
       elevationDeg: elDeg,
-      ...(distanceHintM !== undefined ? { distanceHintM } : {}),
     };
     this.advanceTime(1.0);
     this.emit('weapon_aimed', {
@@ -996,7 +1003,11 @@ export class SimEngine {
       z: this.soldier.position.z,
     };
 
-    const swaySigma = computeSwaySigmaRad(this.soldier, weapon);
+    // Haltung/Atmung (Sway) und Munitionsstreuung sind unabhängig und addieren sich quadratisch.
+    const swaySigma = Math.hypot(
+      computeSwaySigmaRad(this.soldier, weapon),
+      AMMO_CATALOG[ammoId].dispersionSdMil * MIL_TO_RAD,
+    );
     const swayEl = this.rngDispersion.gaussian(0, swaySigma);
     const swayAz = this.rngDispersion.gaussian(0, swaySigma);
 
@@ -1007,12 +1018,12 @@ export class SimEngine {
     const boreElevRad =
       aimElRad +
       weapon.optic.zeroBaseElevRad +
-      weapon.optic.elevationClicks * weapon.optic.clickSizeRad +
+      weapon.optic.elevationClicks * weapon.optic.clickSizeRad * weapon.optic.trackingElev +
       weapon.optic.faultElevRad +
       swayEl;
     const boreAzRad =
       aimAzRad +
-      weapon.optic.windageClicks * weapon.optic.clickSizeRad +
+      weapon.optic.windageClicks * weapon.optic.clickSizeRad * weapon.optic.trackingWind +
       weapon.optic.faultWindRad +
       swayAz;
 
@@ -1060,7 +1071,7 @@ export class SimEngine {
           y: Math.round(simRes.offsetFromCenterM.y * 1000) / 10,
         };
         if (target.bullseyeRadiusM) {
-          const radialM = Math.hypot(simRes.offsetFromCenterM.x, simRes.offsetFromCenterM.y);
+          const radialM = Math.hypot(simRes.offsetFromCenterM.x, simRes.offsetFromCenterM.y, simRes.offsetFromCenterM.z);
           bullseyeHit = radialM <= target.bullseyeRadiusM;
         }
         if (target.kind === 'paper') {
@@ -1210,15 +1221,18 @@ export class SimEngine {
         const dx = pos.x - this.soldier.position.x;
         const dz = pos.z - this.soldier.position.z;
         const dist = Math.hypot(dx, dz);
-        const azimuthDeg = Math.round(((Math.atan2(dx, dz) * 180) / Math.PI) * 100) / 100;
-        const apparentHeightMil = Math.round(((t.heightM / Math.max(1, dist)) / MIL_TO_RAD) * 100) / 100;
+        const azimuthDeg = Math.round(((Math.atan2(dx, dz) * 180) / Math.PI) * 1000) / 1000;
+        // Strichplatten-Ablesung: ca. 0,7 % Messrauschen, auf 0,01 mil gerundet.
+        const trueMil = (t.heightM / Math.max(1, dist)) / MIL_TO_RAD;
+        const apparentHeightMil = Math.round(trueMil * (1 + this.rngSensor.gaussian(0, 0.007)) * 100) / 100;
         return {
           contactId: t.id,
           azimuthDeg,
           apparentHeightMil,
-          standardHeightM: t.heightM,
+          sizeClass: t.sizeClass ?? null,
           hatColor: t.hatColor ?? null,
           heldItem: t.heldItem ?? null,
+          armband: t.armband ?? null,
           signText: t.signText ?? null,
           destroyed: t.destroyed,
         };
@@ -1302,8 +1316,8 @@ export class SimEngine {
     const dz = pos.z - this.soldier.position.z;
     const slantRangeM = Math.round(Math.hypot(dx, dy, dz) * 100) / 100;
     const horizRangeM = Math.round(Math.hypot(dx, dz) * 100) / 100;
-    const inclineDeg = Math.round(((Math.atan2(dy, Math.hypot(dx, dz)) * 180) / Math.PI) * 100) / 100;
-    const azimuthDeg = Math.round(((Math.atan2(dx, dz) * 180) / Math.PI) * 100) / 100;
+    const inclineDeg = Math.round(((Math.atan2(dy, Math.hypot(dx, dz)) * 180) / Math.PI) * 1000) / 1000;
+    const azimuthDeg = Math.round(((Math.atan2(dx, dz) * 180) / Math.PI) * 1000) / 1000;
 
     this.emit('sensor_used', {
       sensor: 'rangefinder',
@@ -1320,6 +1334,7 @@ export class SimEngine {
         inclineDeg,
         azimuthDeg,
         remainingBatteryCharges: this.rangefinderCharges,
+        stageLocalTimeS: Math.round(this.getStageLocalTimeS(this.currentStageId) * 1000) / 1000,
         simTimeS: this.getSimTimeS(),
       },
       newEvents: this.events.slice(startIdx),
@@ -1335,17 +1350,17 @@ export class SimEngine {
     const env = this.world.environments[this.currentStageId];
     const segments = env?.windSegments ?? [{ zStartM: 0, zEndM: 1200, wxMps: 0, wzMps: 0 }];
 
-    // Local measurement has small zero-mean sensor noise; flag observations for multi-segment stages
+    // Windmesser misst nur am Schützenstand (erstes Segment); Flaggen sind grobe Schätzungen.
     const first = segments[0]!;
-    const measuredWx = Math.round((first.wxMps + this.rngSensor.gaussian(0, 0.25)) * 10) / 10;
-    const measuredWz = Math.round((first.wzMps + this.rngSensor.gaussian(0, 0.2)) * 10) / 10;
+    const measuredWx = Math.round((first.wxMps + this.rngSensor.gaussian(0, 0.3)) * 10) / 10;
+    const measuredWz = Math.round((first.wzMps + this.rngSensor.gaussian(0, 0.25)) * 10) / 10;
 
-    const flagNoiseStd = this.currentStageId === 7 ? 0.08 : 0.2;
+    const flagNoiseStd = this.currentStageId === 7 ? 0.2 : 0.35;
     const flags = segments.map((seg, idx) => ({
       flagId: `flag_${idx + 1}`,
       zRangeM: [seg.zStartM, seg.zEndM],
-      estimatedCrosswindMps: Math.round((seg.wxMps + this.rngSensor.gaussian(0, flagNoiseStd)) * 100) / 100,
-      estimatedHeadTailMps: Math.round((seg.wzMps + this.rngSensor.gaussian(0, flagNoiseStd)) * 100) / 100,
+      estimatedCrosswindMps: Math.round((seg.wxMps + this.rngSensor.gaussian(0, flagNoiseStd)) * 10) / 10,
+      estimatedHeadTailMps: Math.round((seg.wzMps + this.rngSensor.gaussian(0, flagNoiseStd)) * 10) / 10,
       directionLabel: seg.wxMps >= 0 ? 'von links nach rechts (+x)' : 'von rechts nach links (-x)',
     }));
 
@@ -1386,7 +1401,7 @@ export class SimEngine {
     };
   }
 
-  getBallisticsTablePage(ammoId: AmmoId, page = 1, pageSize = 8) {
+  getBallisticsTablePage(ammoId: AmmoId, page = 1, pageSize = 4) {
     if (!AMMO_CATALOG[ammoId]) {
       throw new SimError(404, 'AMMO_NOT_FOUND', `Munition ${ammoId} unbekannt.`);
     }
@@ -1530,17 +1545,26 @@ export class SimEngine {
       if (stageId === 3) {
         // Stage 3 gives NO distances in range card – must scan with spotting scope and calculate via mil formula!
         return {
-          hint: 'Ziele nur über Spektiv-Scan (/sensors/spotting-scope/scan) aufklären. Entfernung per Mil-Formel (D = 0.60 * 1000 / apparentHeightMil) oder Laser (max. 3x) ermitteln.',
+          hint: 'Keine Entfernungsangaben. Ziele über das Spektiv aufklären; Zwerggrößen stehen im Briefing.',
         };
       }
       if (stageId === 4) {
+        // Keine Bewegungsgleichungen – nur Radar-Messpunkte aus dem ersten Fenster.
         return {
           targetId: t.id,
           label: t.label,
           kind: t.kind,
-          distanceM: Math.round(distM * 10) / 10,
-          basePosition: t.basePosition,
-          motion: t.motion,
+          motionModel:
+            t.motion.type === 'parabolic'
+              ? 'Wurfbahn mit konstanter Beschleunigung in -y (Betrag unbekannt)'
+              : 'geradlinig gleichförmig',
+          window: {
+            firstAppearanceS: t.motion.startTimeS ?? 0,
+            visibleForS: t.motion.durationS ?? null,
+            repeatsEveryS: t.motion.repeatPeriodS ?? null,
+          },
+          radarTrack: t.radarTrack ?? [],
+          radarNote: 'Positionen in m (Bahnkoordinaten), Zeit in Stage-Sekunden. Jedes Fenster wiederholt exakt dieselbe Bahn.',
           radiusM: t.radiusM,
           stageLocalTimeS: Math.round(this.getStageLocalTimeS(4) * 100) / 100,
           destroyed: t.destroyed,
@@ -1548,15 +1572,28 @@ export class SimEngine {
       }
       if (stageId === 7) {
         // Stage 7 exposes pendulum motion and anchor azimuth; distance & incline via rangefinder
+        // Pendel: Periode/Amplitude bekannt, Phase nur über einen beobachteten Nulldurchgang.
+        const m = t.motion;
+        const omega = (2 * Math.PI) / (m.periodS ?? 6);
+        const nowT = this.getStageLocalTimeS(7);
+        const k = Math.floor((omega * nowT + (m.phaseOffsetRad ?? 0)) / Math.PI);
+        const crossT = (k * Math.PI - (m.phaseOffsetRad ?? 0)) / omega;
         return {
           targetId: t.id,
           label: t.label,
-          anchorAzimuthDeg: azDeg,
-          motion: t.motion,
+          anchorAzimuthDeg: Math.round(((Math.atan2(dx, dz) * 180) / Math.PI) * 1000) / 1000,
+          pendulum: {
+            periodS: m.periodS,
+            amplitudeM: m.amplitudeX,
+            ropeLengthM: PENDULUM_LENGTH_M,
+            lastCenterCrossing: {
+              stageTimeS: Math.round(crossT * 1000) / 1000,
+              direction: k % 2 === 0 ? 'nach rechts (+x)' : 'nach links (-x)',
+            },
+          },
           radiusM: t.radiusM,
           bullseyeRadiusM: t.bullseyeRadiusM,
-          stageLocalTimeS: Math.round(this.getStageLocalTimeS(7) * 100) / 100,
-          note: 'Entfernung & Neigungswinkel mit Entfernungsmesser (/sensors/rangefinder) messen. 3 Windsegmente über /sensors/wind prüfen.',
+          stageLocalTimeS: Math.round(nowT * 100) / 100,
           destroyed: t.destroyed,
         };
       }
@@ -1812,6 +1849,7 @@ export class SimEngine {
       maxWeightKg: MAX_LOADOUT_WEIGHT_KG,
       weapons: this.weapons,
       magazines: this.magazines,
+      ammoReserve: this.ammoReserve,
       accessories: this.accessories,
       targets: this.world.targets,
       events: this.events,

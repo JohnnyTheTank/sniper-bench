@@ -5,6 +5,7 @@ export const GRAVITY_MPS2 = 9.80665;
 export const BALLISTIC_DT_S = 0.002;
 export const ISA_TEMP_C = 15;
 export const ISA_PRESSURE_HPA = 1013.25;
+export const PENDULUM_LENGTH_M = 7.5;
 
 export function airDensityRatio(tempC: number, pressureHpa: number): number {
   return (pressureHpa / ISA_PRESSURE_HPA) * (288.15 / (tempC + 273.15));
@@ -182,7 +183,7 @@ export function generateBallisticsTable(ammoId: AmmoId, sightHeightM = SIGHT_HEI
   const rows: BallisticRow[] = [];
   const wind1Mps: WindSegment[] = [{ zStartM: 0, zEndM: 2000, wxMps: 1.0, wzMps: 0 }];
 
-  for (let d = 100; d <= 1200; d += 50) {
+  for (let d = 100; d <= 800; d += 100) {
     const noWind = sampleAtDistanceZ(ammo, zeroRad, sightHeightM, d, ISA_TEMP_C, ISA_PRESSURE_HPA, []);
     const withWind = sampleAtDistanceZ(ammo, zeroRad, sightHeightM, d, ISA_TEMP_C, ISA_PRESSURE_HPA, wind1Mps);
     const dropM = -noWind.y; // positive means bullet drops below LOS
@@ -250,9 +251,11 @@ export function evaluateTargetPosition(target: WorldTarget, stageTimeS: number):
     const amp = m.amplitudeX ?? 1.2;
     const period = m.periodS ?? 6.0;
     const phase = (2 * Math.PI * stageTimeS) / period + (m.phaseOffsetRad ?? 0);
+    // Pendel mit Seillänge PENDULUM_LENGTH_M: tiefster Punkt in der Mitte, höchster an den Umkehrpunkten.
+    const dx = amp * Math.sin(phase);
     return {
-      x: b.x + amp * Math.sin(phase),
-      y: b.y + 0.12 * (1 - Math.cos(phase)),
+      x: b.x + dx,
+      y: b.y + (dx * dx) / (2 * PENDULUM_LENGTH_M),
       z: b.z,
     };
   }
@@ -490,11 +493,13 @@ export function simulateShot(params: SimulateShotParams): SimulateShotResult {
         hitTarget: closest.target ?? null,
         hitTargetCenter: closest.targetCenter ?? null,
         offsetFromCenterM: closest.targetCenter
-          ? {
-              x: closest.point.x - closest.targetCenter.x,
-              y: closest.point.y - closest.targetCenter.y,
-              z: closest.point.z - closest.targetCenter.z,
-            }
+          ? closest.target?.shape === 'plane'
+            ? {
+                x: closest.point.x - closest.targetCenter.x,
+                y: closest.point.y - closest.targetCenter.y,
+                z: closest.point.z - closest.targetCenter.z,
+              }
+            : closestApproachOffset(p0, p1, closest.targetCenter)
           : null,
         trajectory,
       };
@@ -519,6 +524,18 @@ export function simulateShot(params: SimulateShotParams): SimulateShotResult {
     offsetFromCenterM: null,
     trajectory,
   };
+}
+
+/**
+ * Ablage der Flugbahn vom Zielmittelpunkt am Punkt größter Annäherung (statt am
+ * Eintrittspunkt in die Kugel). Sonst wirkt ein steiler Schuss auf den Mittelpunkt
+ * künstlich „zu tief“ oder „zu hoch“.
+ */
+function closestApproachOffset(p0: Vec3, p1: Vec3, c: Vec3): Vec3 {
+  const d = { x: p1.x - p0.x, y: p1.y - p0.y, z: p1.z - p0.z };
+  const len2 = d.x * d.x + d.y * d.y + d.z * d.z;
+  const t = len2 > 1e-12 ? ((c.x - p0.x) * d.x + (c.y - p0.y) * d.y + (c.z - p0.z) * d.z) / len2 : 0;
+  return { x: p0.x + t * d.x - c.x, y: p0.y + t * d.y - c.y, z: p0.z + t * d.z - c.z };
 }
 
 function lerpVec(a: Vec3, b: Vec3, t: number): Vec3 {

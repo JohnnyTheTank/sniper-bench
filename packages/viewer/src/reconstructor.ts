@@ -30,6 +30,10 @@ export interface ReconstructedTarget {
   hatColor?: string;
   heldItem?: string;
   signText?: string;
+  sizeClass?: string;
+  armband?: string | null;
+  basePosition: Vec3;
+  motionType: string;
 }
 
 export interface ActiveProjectile {
@@ -584,6 +588,10 @@ export function reconstructStateAt(
         hatColor: t.hatColor,
         heldItem: t.heldItem,
         signText: t.signText,
+        sizeClass: t.sizeClass,
+        armband: t.armband ?? null,
+        basePosition: t.basePosition,
+        motionType: t.motion.type,
       };
     });
 

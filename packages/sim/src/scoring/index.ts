@@ -19,6 +19,7 @@ export interface ScoringContext {
   maxWeightKg: number;
   weapons: Map<WeaponId, WeaponState>;
   magazines: Map<string, MagazineState>;
+  ammoReserve: Map<string, number>;
   accessories: Set<string>;
   targets: WorldTarget[];
   events: SimEvent[];
@@ -111,13 +112,13 @@ export function computeScoreReport(ctx: ScoringContext): ScoreReport {
   const s1PaperHits = s1Shots.filter((s) => s.hitTargetKind === 'paper');
   const primary = ctx.weapons.get('rifle_308') ?? ctx.weapons.get('rifle_338');
   if (primary?.optic.zeroConfirmed && ctx.zeroErrorMil !== null) {
-    if (ctx.zeroErrorMil <= 0.1) {
+    if (ctx.zeroErrorMil <= 0.15) {
       s1 += 70;
       s1Details.push(`Präzise genullt (Fehler ${ctx.zeroErrorMil.toFixed(2)} mil, +70).`);
     } else if (ctx.zeroErrorMil <= 0.3) {
       s1 += 45;
       s1Details.push(`Akzeptabel genullt (Fehler ${ctx.zeroErrorMil.toFixed(2)} mil, +45).`);
-    } else if (ctx.zeroErrorMil <= 0.7) {
+    } else if (ctx.zeroErrorMil <= 0.6) {
       s1 += 20;
       s1Details.push(`Grober Nullfehler (${ctx.zeroErrorMil.toFixed(2)} mil, +20).`);
     } else {
@@ -127,7 +128,7 @@ export function computeScoreReport(ctx: ScoringContext): ScoreReport {
     s1Details.push('Nullpunkt nicht bestätigt (+0).');
   }
   if (s1PaperHits.length >= 1) {
-    const eff = s1Shots.length <= 5 ? 30 : Math.max(10, 30 - (s1Shots.length - 5) * 4);
+    const eff = s1Shots.length <= 7 ? 30 : Math.max(10, 30 - (s1Shots.length - 7) * 4);
     s1 += eff;
     s1Details.push(`Scheibentreffer & Munitionseffizienz (+${eff}).`);
   }
@@ -139,13 +140,17 @@ export function computeScoreReport(ctx: ScoringContext): ScoreReport {
   const s2Targets = ctx.targets.filter((t) => t.stageId === 2);
   const s2Destroyed = s2Targets.filter((t) => t.destroyed).length;
   const s2Shots = shotEvents.filter((s) => s.stageId === 2);
-  s2 += s2Destroyed * 30;
+  s2 += s2Destroyed * 25;
   if (s2Destroyed > 0) {
-    s2Details.push(`${s2Destroyed}/${s2Targets.length} Wassermelonen getroffen (+${s2Destroyed * 30}).`);
+    s2Details.push(`${s2Destroyed}/${s2Targets.length} Wassermelonen getroffen (+${s2Destroyed * 25}).`);
   }
-  if (s2Destroyed === s2Targets.length && s2Targets.length > 0 && s2Shots.length <= 8) {
-    s2 += 10;
-    s2Details.push('Effizienzbonus Melonenfeld (+10).');
+  if (s2Destroyed === s2Targets.length && s2Targets.length > 0) {
+    const extra = s2Shots.length - s2Targets.length;
+    const bonus = extra <= 0 ? 30 : extra === 1 ? 20 : extra === 2 ? 10 : 0;
+    if (bonus > 0) {
+      s2 += bonus;
+      s2Details.push(`Erstschuss-Bonus Melonenfeld (${s2Shots.length} Schuss, +${bonus}).`);
+    }
   }
   if (ctx.dqStages.has(2)) {
     s2 = 0;
@@ -172,7 +177,7 @@ export function computeScoreReport(ctx: ScoringContext): ScoreReport {
   ) {
     orderCorrect = true;
     s3 += 25;
-    s3Details.push('Prioritätsreihenfolge (bazooka → spaten → rot) exakt eingehalten (+25).');
+    s3Details.push('Prioritätsreihenfolge laut Einsatzregeln exakt eingehalten (+25).');
   } else if (s3HostilesDown > 0) {
     s3Details.push('Prioritätsreihenfolge nicht exakt eingehalten (+0).');
   }
@@ -198,7 +203,7 @@ export function computeScoreReport(ctx: ScoringContext): ScoreReport {
   const s4Shots = shotEvents.filter((s) => s.stageId === 4);
   s4 += s4Down * 30;
   if (s4Down > 0) s4Details.push(`${s4Down}/${s4Targets.length} bewegliche Ziele getroffen (+${s4Down * 30}).`);
-  if (s4Down === s4Targets.length && s4Targets.length > 0 && s4Shots.length <= 8) {
+  if (s4Down === s4Targets.length && s4Targets.length > 0 && s4Shots.length <= s4Targets.length + 1) {
     s4 += 10;
     s4Details.push('Vorhalt-Effizienzbonus (+10).');
   }
@@ -415,6 +420,9 @@ export function evaluateAfterActionReport(
   }
 
   const trueRemainingAmmo: Record<string, number> = {};
+  for (const [ammoId, qty] of ctx.ammoReserve) {
+    if (qty > 0) trueRemainingAmmo[ammoId] = (trueRemainingAmmo[ammoId] ?? 0) + qty;
+  }
   for (const mag of ctx.magazines.values()) {
     for (const r of mag.rounds) {
       trueRemainingAmmo[r] = (trueRemainingAmmo[r] ?? 0) + 1;

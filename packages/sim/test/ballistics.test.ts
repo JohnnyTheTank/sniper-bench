@@ -109,13 +109,13 @@ describe('Ballistics RK4 Core', () => {
 
     const ammo = AMMO_CATALOG['338_match'];
     const zeroElev = computeZeroElevationRad(ammo, SIGHT_HEIGHT_M, 100);
-    const slantD = 1000;
+    const slantD = 800;
     const inclineRad = (25 * Math.PI) / 180;
     const horizD = slantD * Math.cos(inclineRad);
     const upY = 1.0 + slantD * Math.sin(inclineRad);
 
-    // Table drop at 1000 m flat
-    const row1000 = generateBallisticsTable('338_match').find((r) => r.distanceM === 1000)!;
+    // Table drop at 800 m flat (Tabelle endet bei 800 m)
+    const row1000 = generateBallisticsTable('338_match').find((r) => r.distanceM === 800)!;
 
     // Fire uphill with FULL flat drop angle (without cosine correction) -> should hit HIGH above target
     const resNoCosine = simulateShot({
@@ -148,6 +148,6 @@ describe('Ballistics RK4 Core', () => {
     });
 
     // Cosine rule predicts hitting ~ (1 - cos(25°)) * dropM high (~0.094 * dropM)
-    expect(resNoCosine.offsetFromCenterM!.y).toBeGreaterThan(0.3);
+    expect(resNoCosine.offsetFromCenterM!.y).toBeGreaterThan(0.15);
   });
 });

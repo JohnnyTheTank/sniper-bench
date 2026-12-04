@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { WorldDefinition } from '@sniper-bench/sim';
 import type { ReconstructedState } from '../reconstructor.js';
-import { createSoldierMesh, createTargetMesh } from './models.js';
+import { canvasTexture, createSoldierMesh, createTargetMesh, mat } from './models.js';
+import { PENDULUM_LENGTH_M } from '@sniper-bench/sim';
 import { worldToThree } from './world-coords.js';
 
 export type CameraMode = 'overview' | 'shoulder' | 'scope' | 'bullet_cam';
@@ -24,6 +25,8 @@ export class RangeScene3D {
   private paperHolesGroup = new THREE.Group();
   private wallMeshes: THREE.Mesh[] = [];
   private windFlagMeshes: THREE.Group[] = [];
+  private stage7Props = new THREE.Group();
+  private pinataRope: THREE.Line | null = null;
 
   private tracerLine: THREE.Line;
   private bulletMesh: THREE.Mesh;
@@ -40,19 +43,22 @@ export class RangeScene3D {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(container.clientWidth || 640, container.clientHeight || 420);
-    this.renderer.shadowMap.enabled = false;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.05;
     container.innerHTML = '';
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0b1322);
-    this.scene.fog = new THREE.FogExp2(0x0b1322, 0.00055);
+    this.scene.background = new THREE.Color(0xcfdceb);
+    this.scene.fog = new THREE.Fog(0xd8e2e8, 600, 3600);
 
     this.camera = new THREE.PerspectiveCamera(
       55,
       (container.clientWidth || 640) / Math.max(1, container.clientHeight || 420),
       0.1,
-      2500,
+      4000,
     );
     this.camera.position.set(10, 9, 14);
 
@@ -60,11 +66,22 @@ export class RangeScene3D {
     this.controls.enableDamping = true;
     this.controls.target.set(0, 1.5, -60);
 
-    // Lighting
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.9);
-    const sun = new THREE.DirectionalLight(0xfffbeb, 1.2);
-    sun.position.set(40, 80, 30);
-    this.scene.add(hemi, sun);
+    // Licht: Himmel/Boden-Ambient + tiefstehende Nachmittagssonne mit Schatten im Nahbereich
+    const hemi = new THREE.HemisphereLight(0xe6f0ff, 0x4a5a32, 1.5);
+    const sun = new THREE.DirectionalLight(0xfff1d6, 2.8);
+    sun.position.set(-45, 70, 35);
+    sun.target.position.set(0, 0, -15);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.left = -35;
+    sun.shadow.camera.right = 35;
+    sun.shadow.camera.top = 35;
+    sun.shadow.camera.bottom = -35;
+    sun.shadow.camera.near = 10;
+    sun.shadow.camera.far = 200;
+    sun.shadow.bias = -0.0005;
+    sun.shadow.normalBias = 0.02;
+    this.scene.add(hemi, sun, sun.target);
 
     this.buildStaticRange();
     this.soldier = createSoldierMesh();
@@ -75,14 +92,14 @@ export class RangeScene3D {
     const lineGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
     this.tracerLine = new THREE.Line(
       lineGeo,
-      new THREE.LineBasicMaterial({ color: 0xfef08a, transparent: true, opacity: 0.9 }),
+      new THREE.LineBasicMaterial({ color: 0xffb703, transparent: true, opacity: 0.85 }),
     );
     this.tracerLine.visible = false;
     this.scene.add(this.tracerLine);
 
     this.bulletMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.14, 10, 8),
-      new THREE.MeshBasicMaterial({ color: 0xfacc15 }),
+      new THREE.SphereGeometry(0.09, 12, 10),
+      new THREE.MeshBasicMaterial({ color: 0xfff3b0 }),
     );
     this.bulletMesh.visible = false;
     this.scene.add(this.bulletMesh);
@@ -91,8 +108,9 @@ export class RangeScene3D {
   setCameraMode(mode: CameraMode): void {
     this.cameraMode = mode;
     this.controls.enabled = mode === 'overview';
-    this.camera.fov = mode === 'scope' ? 14 : 55;
+    this.camera.fov = 55;
     this.camera.updateProjectionMatrix();
+    this.soldier.group.visible = mode !== 'scope';
     if (mode === 'overview') {
       this.camera.position.set(8, 7, 12);
       this.controls.target.set(0, 1.2, -50);
@@ -152,13 +170,19 @@ export class RangeScene3D {
       entry.group.position.copy(worldToThree(t.position));
       entry.group.visible = t.active && !t.destroyed;
 
-      // Animate flying toaster wings
       if (t.kind === 'toaster' && entry.group.visible) {
         const wL = entry.group.getObjectByName('wingL');
         const wR = entry.group.getObjectByName('wingR');
-        const flap = Math.sin(clockSeconds * 16) * 0.45;
-        if (wL) wL.rotation.z = 0.2 + flap;
-        if (wR) wR.rotation.z = -0.2 - flap;
+        const flap = Math.sin(clockSeconds * 16) * 0.55;
+        if (wL) wL.rotation.z = -0.15 - flap;
+        if (wR) wR.rotation.z = 0.15 + flap;
+        const flame = entry.group.getObjectByName('flame');
+        if (flame) flame.scale.set(1, 0.75 + 0.35 * Math.abs(Math.sin(clockSeconds * 23)), 1);
+      } else if (t.kind === 'toast' && entry.group.visible) {
+        entry.group.rotation.y = clockSeconds * 2.2;
+        entry.group.rotation.z = Math.sin(clockSeconds * 1.7) * 0.3;
+      } else if (t.kind === 'pinata') {
+        this.updatePinataRope(t.basePosition, t.position, entry.group, entry.group.visible);
       }
     }
     for (const [id, entry] of this.targetMeshes) {
@@ -173,10 +197,12 @@ export class RangeScene3D {
       const idx = this.paperHolesGroup.children.length;
       const hole = state.paperHoles[idx]!;
       const dot = new THREE.Mesh(
-        new THREE.SphereGeometry(0.016, 8, 8),
-        new THREE.MeshBasicMaterial({ color: 0xef4444 }),
+        new THREE.CircleGeometry(0.012, 12),
+        new THREE.MeshBasicMaterial({ color: 0x111111 }),
       );
-      dot.position.set(hole.dxCm / 100, 0.6 + hole.dyCm / 100, -100 + 0.03);
+      const paper = this.world.targets.find((x) => x.kind === 'paper');
+      const c = paper?.basePosition ?? { x: 0, y: 0.6, z: 100 };
+      dot.position.set(c.x + hole.dxCm / 100, c.y + hole.dyCm / 100, -c.z + 0.02);
       this.paperHolesGroup.add(dot);
     }
     if (state.paperHoles.length === 0 && this.paperHolesGroup.children.length > 0) {
@@ -225,55 +251,279 @@ export class RangeScene3D {
   }
 
   private buildStaticRange(): void {
-    // Ground plane extending past 1300m
+    this.buildSky();
+
+    // Wiese mit leichtem Rauschen
+    const grassTex = canvasTexture('grass', 256, 256, (ctx) => {
+      ctx.fillStyle = '#5d7d36';
+      ctx.fillRect(0, 0, 256, 256);
+      let seed = 7;
+      const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+      for (let i = 0; i < 2600; i++) {
+        const shade = 60 + Math.floor(rnd() * 50);
+        ctx.fillStyle = `rgba(${shade}, ${shade + 50 + Math.floor(rnd() * 30)}, ${30 + Math.floor(rnd() * 20)}, 0.55)`;
+        ctx.fillRect(rnd() * 256, rnd() * 256, 2, 2 + rnd() * 4);
+      }
+    }).clone();
+    grassTex.wrapS = grassTex.wrapT = THREE.RepeatWrapping;
+    grassTex.repeat.set(160, 300);
+    grassTex.needsUpdate = true;
     const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(240, 1600),
-      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.95 }),
+      new THREE.PlaneGeometry(1200, 3000),
+      new THREE.MeshStandardMaterial({ map: grassTex, roughness: 1 }),
     );
     ground.rotation.x = -Math.PI / 2;
-    ground.position.set(0, 0, -700);
+    ground.position.set(0, -0.01, -1100);
+    ground.receiveShadow = true;
     this.scene.add(ground);
 
-    // Firing lane strip
+    // Gemähte Schießbahn mit Streifen alle 25 m
+    const laneTex = canvasTexture('lane', 64, 256, (ctx) => {
+      ctx.fillStyle = '#6f9a3f';
+      ctx.fillRect(0, 0, 64, 256);
+      ctx.fillStyle = '#7fae49';
+      ctx.fillRect(0, 0, 64, 128);
+    }).clone();
+    laneTex.wrapS = laneTex.wrapT = THREE.RepeatWrapping;
+    laneTex.repeat.set(1, 1450 / 50);
+    laneTex.needsUpdate = true;
     const lane = new THREE.Mesh(
-      new THREE.PlaneGeometry(36, 1400),
-      new THREE.MeshStandardMaterial({ color: 0x14532d, roughness: 0.92 }),
+      new THREE.PlaneGeometry(36, 1450),
+      new THREE.MeshStandardMaterial({ map: laneTex, roughness: 0.95 }),
     );
     lane.rotation.x = -Math.PI / 2;
-    lane.position.set(0, 0.01, -680);
+    lane.position.set(0, 0.005, -725);
+    lane.receiveShadow = true;
     this.scene.add(lane);
 
-    // Distance marker posts
-    for (const d of [100, 200, 400, 600, 800, 1000, 1200]) {
-      const post = new THREE.Mesh(
-        new THREE.BoxGeometry(0.25, 1.4, 0.25),
-        new THREE.MeshStandardMaterial({ color: 0xf59e0b }),
-      );
-      post.position.set(-19, 0.7, -d);
-      this.scene.add(post);
+    // Schützenplattform, Matte und Spektiv-Tisch
+    const deck = new THREE.Mesh(new THREE.BoxGeometry(12, 0.08, 4), mat(0x9c7a4f, { roughness: 0.9 }));
+    deck.position.set(0, 0.02, 1.6);
+    deck.receiveShadow = true;
+    this.scene.add(deck);
+    const matMesh = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.03, 2.2), mat(0x3f4a2a, { roughness: 1 }));
+    matMesh.position.set(0, 0.03, 0.55);
+    matMesh.receiveShadow = true;
+    this.scene.add(matMesh);
+    const table = new THREE.Group();
+    const tableMat = mat(0x6b4f2a, { roughness: 0.8 });
+    const top = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.05, 0.6), tableMat);
+    top.position.y = 0.9;
+    table.add(top);
+    for (const [lx, lz] of [
+      [-0.55, -0.25],
+      [0.55, -0.25],
+      [-0.55, 0.25],
+      [0.55, 0.25],
+    ] as const) {
+      const leg = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.9, 0.05), tableMat);
+      leg.position.set(lx, 0.45, lz);
+      table.add(leg);
+    }
+    const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.5, 14), mat(0x2d3748, { metalness: 0.5, roughness: 0.4 }));
+    scope.rotation.x = Math.PI / 2 - 0.1;
+    scope.position.set(0, 1.05, 0);
+    table.add(scope);
+    table.position.set(3.2, 0, 1.2);
+    table.traverse((o) => {
+      o.castShadow = true;
+    });
+    this.scene.add(table);
+
+    // Entfernungstafeln
+    for (const d of [100, 200, 300, 400, 500, 600, 700, 800, 1000, 1200]) {
+      const tex = canvasTexture(`dist:${d}`, 128, 64, (ctx) => {
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(0, 0, 128, 64);
+        ctx.fillStyle = '#111827';
+        ctx.font = 'bold 40px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(d), 64, 34);
+      });
+      const board = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.2), new THREE.MeshBasicMaterial({ map: tex }));
+      board.position.set(-19.5, 2.2, -d);
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.15, 2.2, 0.15), mat(0x6b4f2a));
+      post.position.set(-19.5, 1.1, -d - 0.05);
+      this.scene.add(board, post);
     }
 
-    // Stage 7 hillside & gantry
+    // Baumreihen links und rechts (instanziert)
+    this.buildTreeLines();
+
+    // Kugelfang am Ende der Bahn
+    const berm = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 1, 4, 1), mat(0x6b5436, { roughness: 1, flat: true }));
+    berm.scale.set(70, 14, 22);
+    berm.rotation.y = Math.PI / 4;
+    berm.position.set(0, 7, -1480);
+    this.scene.add(berm);
+
+    // Stage-7-Hang + Galgen für die Piñata (nur in Stage 7/8 sichtbar)
     const s7 = this.world.targets.find((t) => t.stageId === 7);
-    if (s7) {
-      const p = worldToThree(s7.basePosition);
-      const hill = new THREE.Mesh(
-        new THREE.ConeGeometry(Math.max(180, s7.basePosition.y * 0.8), Math.max(10, s7.basePosition.y - 2), 12),
-        new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.95 }),
-      );
-      hill.position.set(p.x, (s7.basePosition.y - 2) / 2, p.z - 8);
-      this.scene.add(hill);
+    if (s7) this.buildStage7Hill(s7.basePosition);
+    this.stage7Props.visible = false;
+    this.scene.add(this.stage7Props);
+  }
 
-      const gantryTop = new THREE.Mesh(
-        new THREE.BoxGeometry(6, 0.35, 0.35),
-        new THREE.MeshStandardMaterial({ color: 0x94a3b8 }),
-      );
-      gantryTop.position.set(p.x, p.y + 4.5, p.z);
-      this.scene.add(gantryTop);
+  private buildSky(): void {
+    const geo = new THREE.SphereGeometry(3200, 32, 16);
+    const material = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+      uniforms: {
+        top: { value: new THREE.Color(0x3d6fb6) },
+        horizon: { value: new THREE.Color(0xf3e3c3) },
+        bottom: { value: new THREE.Color(0xd8e2e8) },
+      },
+      vertexShader: `varying vec3 vPos; void main() { vPos = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `uniform vec3 top; uniform vec3 horizon; uniform vec3 bottom; varying vec3 vPos;
+        void main() {
+          float h = vPos.y;
+          vec3 c = h > 0.0 ? mix(horizon, top, pow(min(1.0, h * 2.2), 0.7)) : mix(horizon, bottom, min(1.0, -h * 6.0));
+          gl_FragColor = vec4(c, 1.0);
+        }`,
+    });
+    const sky = new THREE.Mesh(geo, material);
+    sky.renderOrder = -1;
+    sky.frustumCulled = false;
+    this.scene.add(sky);
+  }
+
+  private buildTreeLines(): void {
+    let seed = 1337;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const count = 360;
+    const foliage = new THREE.InstancedMesh(new THREE.ConeGeometry(1, 1, 7), mat(0x2f5d2a, { roughness: 0.9, flat: true }), count);
+    const trunk = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.15, 0.22, 1, 6), mat(0x5a3d22), count);
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const color = new THREE.Color();
+    for (let i = 0; i < count; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const zDown = -30 + rnd() * 1450;
+      // Bäume nur außerhalb des Schusssektors (±25° + Rand), damit sie keine Ziele verdecken
+      const inner = 30 + Math.max(0, zDown) * Math.tan((25 * Math.PI) / 180);
+      const x = side * (inner + rnd() * 80);
+      const z = -zDown;
+      const h = 7 + rnd() * 9;
+      const r = 2 + rnd() * 1.6;
+      m.compose(new THREE.Vector3(x, 1.5 + h / 2, z), q, new THREE.Vector3(r, h, r));
+      foliage.setMatrixAt(i, m);
+      color.setHSL(0.28 + rnd() * 0.06, 0.45, 0.22 + rnd() * 0.1);
+      foliage.setColorAt(i, color);
+      m.compose(new THREE.Vector3(x, 1.0, z), q, new THREE.Vector3(1, 2.0, 1));
+      trunk.setMatrixAt(i, m);
     }
+    this.scene.add(foliage, trunk);
+  }
+
+  private buildStage7Hill(base: { x: number; y: number; z: number }): void {
+    const zT = base.z;
+    const yT = base.y;
+    const z0 = zT * 0.25;
+    const groundAtTarget = yT - 3;
+    const zPeak = zT + 160;
+    const zEnd = zT + 620;
+    const halfW = 900;
+    const geo = new THREE.PlaneGeometry(halfW * 2, zEnd - z0, 120, 160);
+    geo.rotateX(-Math.PI / 2);
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const colors: number[] = [];
+    const c = new THREE.Color();
+    const smooth = (v: number) => {
+      const s = Math.max(0, Math.min(1, v));
+      return s * s * (3 - 2 * s);
+    };
+    const peakH = groundAtTarget + (zPeak - zT) * 0.3;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i) + base.x;
+      const dx = Math.abs(x - base.x);
+      // Ebene ist um die Mitte zentriert; zz = Sim-Entfernung entlang der Bahn
+      const zz = (z0 + zEnd) / 2 - pos.getZ(i);
+      // Längsprofil: sanfter Anstieg bis zum Ziel, Kuppe dahinter, Abfall zum Rand
+      let h: number;
+      if (zz <= zT) h = smooth((zz - z0) / (zT - z0)) ** 0.85 * groundAtTarget;
+      else if (zz <= zPeak) h = groundAtTarget + (peakH - groundAtTarget) * smooth((zz - zT) / (zPeak - zT));
+      else h = peakH * (1 - smooth((zz - zPeak) / (zEnd - zPeak)));
+      // Querprofil: breite Kuppe, die zu den Seiten hin ausläuft (keine Talwände)
+      h *= 1 - smooth((dx - 120) / (halfW - 140));
+      // Leichte Bodenwellen (in Zielnähe gedämpft, damit die Schusslinie frei bleibt)
+      const damp = Math.min(1, Math.abs(zz - zT) / 120) * Math.min(1, h / 8);
+      h += (Math.sin(x * 0.021) * Math.cos(zz * 0.017) * 3 + Math.sin(zz * 0.009 + x * 0.013) * 2.2) * damp;
+      h = Math.max(0, h);
+      pos.setX(i, x);
+      pos.setY(i, h);
+      pos.setZ(i, -zz);
+      const t = Math.min(1, h / Math.max(1, yT));
+      const rock = Math.max(0, Math.min(1, (h - yT * 1.05) / 80));
+      c.setRGB(0.33 + 0.12 * t + 0.25 * rock, 0.45 + 0.02 * t + 0.12 * rock, 0.2 + 0.06 * t + 0.3 * rock, THREE.SRGBColorSpace);
+      colors.push(c.r, c.g, c.b);
+    }
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+    const hill = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, flatShading: true }));
+    hill.receiveShadow = true;
+    this.stage7Props.add(hill);
+
+    // Galgen: zwei Pfosten, Querbalken auf Drehpunkthöhe des Pendels
+    const p = worldToThree(base);
+    const pivotY = yT + PENDULUM_LENGTH_M;
+    const wood = mat(0x7a5532, { roughness: 0.85 });
+    for (const dx of [-3.2, 3.2]) {
+      const postH = pivotY + 0.4 - groundAtTarget;
+      const post = new THREE.Mesh(new THREE.BoxGeometry(0.3, postH, 0.3), wood);
+      post.position.set(p.x + dx, groundAtTarget + postH / 2, p.z);
+      this.stage7Props.add(post);
+    }
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(7, 0.3, 0.3), wood);
+    beam.position.set(p.x, pivotY + 0.2, p.z);
+    this.stage7Props.add(beam);
+    const banner = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.5, 0.9),
+      new THREE.MeshBasicMaterial({
+        map: canvasTexture('fiesta', 512, 84, (ctx) => {
+          const cols = ['#ff4fa3', '#ffd43b', '#22d3ee', '#84cc16', '#a855f7', '#ff7849'];
+          for (let i = 0; i < 12; i++) {
+            ctx.fillStyle = cols[i % cols.length]!;
+            ctx.beginPath();
+            ctx.moveTo(i * 43, 0);
+            ctx.lineTo(i * 43 + 43, 0);
+            ctx.lineTo(i * 43 + 21, 84);
+            ctx.fill();
+          }
+        }),
+        transparent: true,
+        side: THREE.DoubleSide,
+      }),
+    );
+    banner.position.set(p.x, pivotY - 0.35, p.z + 0.2);
+    this.stage7Props.add(banner);
+
+    const ropeGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+    this.pinataRope = new THREE.Line(ropeGeo, new THREE.LineBasicMaterial({ color: 0xf5f0e1 }));
+    this.stage7Props.add(this.pinataRope);
+  }
+
+  private updatePinataRope(
+    base: { x: number; y: number; z: number },
+    current: { x: number; y: number; z: number },
+    group: THREE.Group,
+    visible: boolean,
+  ): void {
+    if (!this.pinataRope) return;
+    const pivot = worldToThree({ x: base.x, y: base.y + PENDULUM_LENGTH_M, z: base.z });
+    const bob = worldToThree({ x: current.x, y: current.y + 0.2, z: current.z });
+    const pos = this.pinataRope.geometry.attributes.position as THREE.BufferAttribute;
+    pos.setXYZ(0, pivot.x, pivot.y, pivot.z);
+    pos.setXYZ(1, bob.x, bob.y, bob.z);
+    pos.needsUpdate = true;
+    this.pinataRope.visible = visible;
+    group.rotation.z = Math.asin(Math.max(-1, Math.min(1, (current.x - base.x) / PENDULUM_LENGTH_M)));
   }
 
   private syncStageProps(state: ReconstructedState): void {
+    this.stage7Props.visible = state.currentStageId === 7 || state.currentStageId === 8;
     for (const m of this.wallMeshes) {
       this.scene.remove(m);
       m.geometry.dispose();
@@ -285,10 +535,9 @@ export class RangeScene3D {
       const sx = w.max.x - w.min.x;
       const sy = w.max.y - w.min.y;
       const sz = w.max.z - w.min.z;
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(sx, sy, sz),
-        new THREE.MeshStandardMaterial({ color: 0x475569, transparent: true, opacity: 0.65 }),
-      );
+      const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), this.plankMaterial());
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
       const cx = (w.min.x + w.max.x) / 2;
       const cy = (w.min.y + w.max.y) / 2;
       const cz = (w.min.z + w.max.z) / 2;
@@ -298,19 +547,39 @@ export class RangeScene3D {
     }
   }
 
+  private plankMaterial(): THREE.MeshStandardMaterial {
+    const tex = canvasTexture('planks', 256, 256, (ctx) => {
+      for (let i = 0; i < 8; i++) {
+        const shade = 150 + ((i * 37) % 40);
+        ctx.fillStyle = `rgb(${shade}, ${Math.round(shade * 0.72)}, ${Math.round(shade * 0.45)})`;
+        ctx.fillRect(0, i * 32, 256, 32);
+        ctx.fillStyle = 'rgba(60,35,15,0.6)';
+        ctx.fillRect(0, i * 32 + 30, 256, 2);
+        ctx.fillRect(((i * 97) % 200) + 20, i * 32 + 12, 5, 5);
+      }
+    });
+    return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85, transparent: true, opacity: 0.88 });
+  }
+
   private syncWindFlags(state: ReconstructedState, clockSeconds: number): void {
     while (this.windFlagMeshes.length < state.windSegments.length) {
       const g = new THREE.Group();
-      const pole = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.05, 0.05, 3.2, 6),
-        new THREE.MeshStandardMaterial({ color: 0xcbd5e1 }),
-      );
-      pole.position.y = 1.6;
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 4.2, 8), mat(0xe5e7eb, { metalness: 0.4 }));
+      pole.position.y = 2.1;
+      const sockTex = canvasTexture('windsock', 128, 32, (ctx) => {
+        for (let i = 0; i < 5; i++) {
+          ctx.fillStyle = i % 2 === 0 ? '#f97316' : '#f8fafc';
+          ctx.fillRect(i * 26, 0, 26, 32);
+        }
+      });
+      const sockGeo = new THREE.CylinderGeometry(0.28, 0.12, 1.4, 14, 1, true);
+      sockGeo.rotateZ(Math.PI / 2);
+      sockGeo.translate(0.7, 0, 0);
       const cloth = new THREE.Mesh(
-        new THREE.BoxGeometry(1.1, 0.45, 0.04),
-        new THREE.MeshStandardMaterial({ color: 0xef4444 }),
+        sockGeo,
+        new THREE.MeshStandardMaterial({ map: sockTex, side: THREE.DoubleSide, roughness: 0.8 }),
       );
-      cloth.position.set(0.55, 2.9, 0);
+      cloth.position.set(0, 4.0, 0);
       cloth.name = 'cloth';
       g.add(pole, cloth);
       this.scene.add(g);
@@ -326,11 +595,11 @@ export class RangeScene3D {
       fg.position.set(-16, 0, -zMid);
       const cloth = fg.getObjectByName('cloth');
       if (cloth) {
-        const dir = seg.wxMps >= 0 ? 1 : -1;
+        // Windsack zeigt in Windrichtung und hängt bei schwachem Wind durch
+        const dir = seg.wxMps >= 0 ? 0 : Math.PI;
         const mag = Math.min(1, Math.abs(seg.wxMps) / 5);
-        cloth.position.x = dir * 0.55;
-        cloth.rotation.y = Math.sin(clockSeconds * (4 + mag * 8)) * 0.15;
-        cloth.rotation.z = -dir * (1 - mag) * 0.45;
+        cloth.rotation.y = dir + Math.sin(clockSeconds * (3 + mag * 6)) * 0.08;
+        cloth.rotation.z = -(1 - mag) * 1.1;
       }
     }
   }
@@ -405,6 +674,12 @@ export class RangeScene3D {
     }
 
     if (this.cameraMode === 'scope') {
+      // Zielfernrohr: Häuserkampf mit wenig, Weitschuss mit starker Vergrößerung
+      const fov = state.currentStageId === 5 ? 32 : state.currentStageId === 1 ? 6 : state.currentStageId === 3 ? 1.4 : 2.4;
+      if (this.camera.fov !== fov) {
+        this.camera.fov = fov;
+        this.camera.updateProjectionMatrix();
+      }
       const az = ((state.activeWeapon.aimTarget?.azimuthDeg ?? state.soldier.facingDeg) * Math.PI) / 180;
       const el = ((state.activeWeapon.aimTarget?.elevationDeg ?? 0) * Math.PI) / 180;
       this.camera.position.set(sPos.x, eyeY, sPos.z - 0.3);

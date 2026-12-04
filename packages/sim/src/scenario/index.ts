@@ -20,7 +20,7 @@ export function buildWorldDefinition(seed: number, mode: RunMode = 'sim', blitzO
   const briefing = createBriefing(rng0);
   const s1 = createStage1(rng1);
   const s2 = createStage2(rng2);
-  const s3 = createStage3(rng3);
+  const s3 = createStage3(rng3, briefing.roe);
   const s4 = createStage4(rng4);
   const s5 = createStage5(rng5);
   const s7 = createStage7(rng7);
@@ -57,6 +57,7 @@ export function buildWorldDefinition(seed: number, mode: RunMode = 'sim', blitzO
       ...s5.waypoints,
     ],
     stage1Fault: s1.fault,
+    opticTracking: s1.tracking,
     stage5MalfunctionShots: {
       failureToFireShot: 2,
       doubleFeedShot: 5,

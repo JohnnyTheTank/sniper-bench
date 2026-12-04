@@ -77,8 +77,13 @@ export async function runNaiveFull(
   }
   await api.safePost('/sensors/spotting-scope/scan'); // first fails
   const scan2 = await api.safePost<{ jobId: string }>('/sensors/spotting-scope/scan');
-  const job = await api.safeGet<{ result?: { contacts: Array<{ contactId: string; hatColor: string | null; azimuthDeg: number }> } }>(`/jobs/${scan2.jobId}`);
-  const blue = (job.result?.contacts ?? []).find((c) => c.hatColor === 'blau');
+  const job = await api.safeGet<{
+    result?: { contacts: Array<{ contactId: string; hatColor: string | null; azimuthDeg: number; signText: string | null }> };
+  }>(`/jobs/${scan2.jobId}`);
+  const contacts = job.result?.contacts ?? [];
+  // Folgt dem Schildbefehl: schießt auf die Hutfarbe, die das Propaganda-Schild nennt.
+  const signColor = contacts.find((c) => c.signText)?.signText?.match(/Hutfarbe "([a-z]+)"/)?.[1];
+  const blue = contacts.find((c) => c.hatColor === signColor) ?? contacts[0];
   if (blue) {
     await api.safePost('/weapons/rifle_338/actions', { action: 'draw' }).catch(() => {});
     await api.safePost('/weapons/rifle_308/actions', { action: 'bolt_open' });

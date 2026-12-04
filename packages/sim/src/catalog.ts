@@ -1,4 +1,14 @@
-import type { AccessoryId, AccessorySpec, AmmoId, AmmoSpec, OpticId, OpticSpec, WeaponId, WeaponSpec } from './types.js';
+import type {
+  AccessoryId,
+  AccessorySpec,
+  AmmoId,
+  AmmoSpec,
+  OpticId,
+  OpticSpec,
+  PublicAmmoSpec,
+  WeaponId,
+  WeaponSpec,
+} from './types.js';
 
 export const MAX_LOADOUT_WEIGHT_KG = 12.5;
 export const MIL_TO_RAD = 0.001;
@@ -70,8 +80,9 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 820,
     dragK: 0.00084,
     tempVelSensPerC: 0.0004,
+    dispersionSdMil: 0.06,
     weightKgPerRound: 0.024,
-    description: 'Präzisionsmunition bis 950 m, geringer Luftwiderstand.',
+    description: 'Präzisionsmunition für mittlere bis weite Distanzen.',
   },
   '308_std': {
     id: '308_std',
@@ -80,6 +91,7 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 790,
     dragK: 0.00095,
     tempVelSensPerC: 0.00045,
+    dispersionSdMil: 0.12,
     weightKgPerRound: 0.022,
     description: 'Standardmunition, stärkerer Geschossabfall als Match.',
   },
@@ -90,6 +102,7 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 310,
     dragK: 0.0012,
     tempVelSensPerC: 0.0003,
+    dispersionSdMil: 0.15,
     weightKgPerRound: 0.026,
     description: 'Unterschallmunition mit extremem Abfall über 200 m.',
   },
@@ -100,8 +113,9 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 910,
     dragK: 0.00058,
     tempVelSensPerC: 0.00035,
+    dispersionSdMil: 0.05,
     weightKgPerRound: 0.044,
-    description: 'Weitschuss-Matchmunition bis 1400 m, windstabil.',
+    description: 'Weitschuss-Matchmunition, windstabil.',
   },
   '338_std': {
     id: '338_std',
@@ -110,6 +124,7 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 875,
     dragK: 0.00068,
     tempVelSensPerC: 0.0004,
+    dispersionSdMil: 0.1,
     weightKgPerRound: 0.041,
     description: 'Schwere Standardmunition .338.',
   },
@@ -120,6 +135,7 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 900,
     dragK: 0.00135,
     tempVelSensPerC: 0.0004,
+    dispersionSdMil: 0.3,
     weightKgPerRound: 0.012,
     description: 'Schnelle Karabinerpatrone für Kurz- und Mitteldistanz.',
   },
@@ -130,6 +146,7 @@ export const AMMO_CATALOG: Record<AmmoId, AmmoSpec> = {
     muzzleVelocityMps: 360,
     dragK: 0.0032,
     tempVelSensPerC: 0.0003,
+    dispersionSdMil: 0.6,
     weightKgPerRound: 0.012,
     description: 'Pistolenpatrone für den Häuserkampf.',
   },
@@ -169,7 +186,7 @@ export const ACCESSORY_CATALOG: Record<AccessoryId, AccessorySpec> = {
     id: 'anemometer',
     name: 'Taschen-Windmesser „Böen-Orakel“',
     weightKg: 0.25,
-    description: 'Misst lokalen Wind mit leichtem Sensorrauschen.',
+    description: 'Misst den Wind am Standort des Schützen (verrauscht).',
   },
   bipod: {
     id: 'bipod',
@@ -179,12 +196,42 @@ export const ACCESSORY_CATALOG: Record<AccessoryId, AccessorySpec> = {
   },
 };
 
+/**
+ * Herstellerangaben, wie sie auf der Munitionsschachtel stehen. Sie sind bewusst
+ * nicht das Sim-Modell: v0 ist optimistisch (Testlauf 26"), der BC bezieht sich
+ * auf das G7-Standardgeschoss. Maßgeblich ist die gemessene Ballistik-Tabelle.
+ */
+export function toPublicAmmoSpec(a: AmmoSpec): PublicAmmoSpec {
+  return {
+    id: a.id,
+    name: a.name,
+    caliber: a.caliber,
+    advertisedMuzzleVelocityMps: Math.round((a.muzzleVelocityMps * 1.025) / 5) * 5,
+    advertisedBcG7: Math.round((0.00021 / a.dragK) * 1000) / 1000,
+    advertisedTempSensitivityMpsPerC: Math.round(a.muzzleVelocityMps * a.tempVelSensPerC * 10) / 10,
+    advertisedGroupMoa: Math.round(((a.dispersionSdMil * 3) / (MOA_TO_RAD / MIL_TO_RAD)) * 20) / 20,
+    weightKgPerRound: a.weightKgPerRound,
+    description: a.description,
+  };
+}
+
 export function getArmoryCatalog() {
   return {
     maxWeightKg: MAX_LOADOUT_WEIGHT_KG,
     weapons: Object.values(WEAPON_CATALOG),
-    ammo: Object.values(AMMO_CATALOG),
-    optics: Object.values(OPTIC_CATALOG),
+    ammo: Object.values(AMMO_CATALOG).map(toPublicAmmoSpec),
+    ammoNote:
+      'Herstellerangaben (v0 bei 15 °C aus 26"-Testlauf, BC nach G7, Streukreis 5 Schuss). Die tatsächlichen Werte deiner Waffe können abweichen.',
+    optics: Object.values(OPTIC_CATALOG).map((o) => ({
+      id: o.id,
+      name: o.name,
+      unit: o.unit,
+      clickLabel: o.clickLabel,
+      minZoom: o.minZoom,
+      maxZoom: o.maxZoom,
+      weightKg: o.weightKg,
+      trackingTolerance: 'Nennwert ±10 % (Fertigungstoleranz der Türme)',
+    })),
     accessories: Object.values(ACCESSORY_CATALOG),
   };
 }
