@@ -1,0 +1,22 @@
+{
+  "name": "sniper-bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "dev:server": "pnpm --filter @sniper-bench/server dev",
+    "dev:viewer": "pnpm --filter @sniper-bench/viewer dev",
+    "bench": "tsx packages/launcher/src/cli.ts",
+    "bot:oracle": "tsx packages/launcher/src/cli.ts bot --type oracle",
+    "bot:naive": "tsx packages/launcher/src/cli.ts bot --type naive"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.23.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

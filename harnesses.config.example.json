@@ -1,0 +1,8 @@
+{
+  "custom": {
+    "command": "my-agent-cli",
+    "args": ["--prompt", "{{prompt}}", "--model", "{{model}}", "--cwd", "{{workDir}}"],
+    "sandboxed": false,
+    "version": "1.0.0"
+  }
+}

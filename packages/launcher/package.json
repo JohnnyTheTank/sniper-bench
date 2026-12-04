@@ -1,0 +1,19 @@
+{
+  "name": "@sniper-bench/launcher",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/cli.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "bench": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "@sniper-bench/server": "workspace:*",
+    "@sniper-bench/sim": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0"
+  }
+}

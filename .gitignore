@@ -1,0 +1,8 @@
+node_modules/
+dist/
+runs/
+.vite/
+*.tsbuildinfo
+.DS_Store
+.spectate-token
+harnesses.config.json
